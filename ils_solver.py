@@ -10,8 +10,17 @@ import time
 from itertools import chain
 
 # Problem related parameters
+# Relative weights of the move types (a weight of 0 turns a move off). Original weights:
+#   subtree 10, internal 15, leaf 2.5, leafs 5, root 2.5, top 15, bottom 10, level 5, path 5,
+#   partial_path 10, partial_path_bottom 20
+# The move ablation (2026-12-03: each move turned off in turn, 2 runs of 50 instances) showed that
+# the results get better without 'bottom', 'level', 'partial_path' and 'partial_path_bottom' (they
+# re-place many nodes per move and rarely improve), so they are off.
 node_type_selection_probability = {'subtree': 10, 'internal': 15, 'leaf': 2.5, 'leafs': 5, 'root': 2.5, 'top': 15,
-                                   'bottom': 10, 'level': 5, 'path': 5, 'partial_path': 10, 'partial_path_bottom': 20}
+                                   'bottom': 0, 'level': 0, 'path': 5, 'partial_path': 0, 'partial_path_bottom': 0}
+# order in which the move types are listed for the weighted choice (as in the original chain)
+move_type_order = ('subtree', 'internal', 'leaf', 'root', 'top', 'level', 'path', 'leafs', 'partial_path',
+                   'partial_path_bottom', 'bottom')
 random_walk_limit = 0.9
 sub_tree_size_probability = 0.8
 top_max_limit_probability = 0.8
@@ -1305,96 +1314,64 @@ class IteratedLocalSearch:
                 return [node], 'rebuild'
         tabu_status = True
         while tabu_status:
-            random_number = random.randrange(0, 101)
-            if random_number <= node_type_selection_probability['subtree']:
+            # weighted choice among the move types with a positive weight
+            node_type = None
+            total = sum(node_type_selection_probability[t] for t in move_type_order)
+            r = random.random() * total
+            for t in move_type_order:
+                w = node_type_selection_probability[t]
+                if w <= 0:
+                    continue
+                node_type = t
+                r -= w
+                if r < 0:
+                    break
+            if node_type is None:
+                node_type = 'subtree'  # every weight is 0: fall back to one move type
+            if node_type == 'subtree':
                 selected_nodes = self.get_sub_tree_nodes(s.representation, s.fitness, s.root,
                                                          self.solution_parents(s), self.critical_leaf(s)) \
                     if self.use_critical(s) else self.get_sub_tree_nodes(s.representation, s.fitness, s.root,
                                                          self.solution_parents(s))
                 node_type = 'subtree'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal']:
+            elif node_type == 'internal':
                 critical = self.critical_internal_node(s) if self.use_critical(s) else None
                 selected_nodes = [critical] if critical is not None else \
                     [self.get_internal_node(s.representation, s.root, self.solution_parents(s))]
                 node_type = 'internal'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf']:
+            elif node_type == 'leaf':
                 selected_nodes = [self.critical_leaf(s)] if self.use_critical(s) else \
                     [self.get_leaf_node(s.representation)]
                 node_type = 'leaf'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root']:
+            elif node_type == 'root':
                 selected_nodes = [s.root]
                 node_type = 'root'
                 tabu_status = False
                 break
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top']:
+            elif node_type == 'top':
                 selected_nodes = self.get_top_nodes(s)
                 node_type = 'top'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top'] + \
-                    node_type_selection_probability['level']:
+            elif node_type == 'level':
                 selected_nodes = self.get_longer_level_nodes(s)
                 node_type = 'level'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top'] + \
-                    node_type_selection_probability['level'] + \
-                    node_type_selection_probability['path']:
+            elif node_type == 'path':
                 selected_nodes = self.critical_path(s) if self.use_critical(s) else self.get_longer_path_nodes(s)
                 node_type = 'path'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top'] + \
-                    node_type_selection_probability['level'] + \
-                    node_type_selection_probability['path'] + \
-                    node_type_selection_probability['leafs']:
+            elif node_type == 'leafs':
                 selected_nodes = self.get_leaf_nodes_with_non_related_parent(s.representation, s.root,
                                                                              self.solution_parents(s))
                 node_type = 'leafs'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top'] + \
-                    node_type_selection_probability['level'] + \
-                    node_type_selection_probability['path'] + \
-                    node_type_selection_probability['leafs'] + \
-                    node_type_selection_probability['partial_path']:
+            elif node_type == 'partial_path':
                 selected_nodes = self.get_partial_path_nodes(s, self.critical_path(s)) if self.use_critical(s) \
                     else self.get_partial_path_nodes(s)
                 node_type = 'partial_path'
-            elif random_number <= node_type_selection_probability['subtree'] + \
-                    node_type_selection_probability['internal'] + \
-                    node_type_selection_probability['leaf'] + \
-                    node_type_selection_probability['root'] + \
-                    node_type_selection_probability['top'] + \
-                    node_type_selection_probability['level'] + \
-                    node_type_selection_probability['path'] + \
-                    node_type_selection_probability['leafs'] + \
-                    node_type_selection_probability['partial_path'] + \
-                    node_type_selection_probability['partial_path_bottom']:
+            elif node_type == 'partial_path_bottom':
                 selected_nodes = self.get_partial_path_from_bottom_nodes(s.representation, s.fitness, s.root,
                                                                          self.solution_parents(s), self.critical_leaf(s)) \
                     if self.use_critical(s) else self.get_partial_path_from_bottom_nodes(s.representation, s.fitness, s.root,
                                                                          self.solution_parents(s))
                 node_type = 'partial_path_bottom'
-            else:
+            elif node_type == 'bottom':
                 selected_nodes = self.get_bottom_nodes(s)
                 node_type = 'bottom'
             parents = self.solution_parents(s) if TABU_FIX else None
