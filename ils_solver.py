@@ -1,148 +1,115 @@
-from copy import *
-import random
-import sys
-import os
-from operator import itemgetter
-from Queue import Queue
-from math import log, log2
-import signal
-import time
-from itertools import chain
+"""Iterated local search for treedepth decomposition (PACE 2020, heuristic track).
 
-# Problem related parameters
-# Relative weights of the move types (a weight of 0 turns a move off). Original weights:
-#   subtree 10, internal 15, leaf 2.5, leafs 5, root 2.5, top 15, bottom 10, level 5, path 5,
-#   partial_path 10, partial_path_bottom 20
-# The move ablation (2026-12-03: each move turned off in turn, 2 runs of 50 instances) showed that
-# the results get better without 'bottom', 'level', 'partial_path' and 'partial_path_bottom' (they
-# re-place many nodes per move and rarely improve), so they are off.
+The solver builds an initial decomposition (greedy insertion and recursive separator
+construction, the shallower one is kept) and improves it with an iterated local search:
+weighted moves that re-place vertices, a rebuild move that decomposes a subtree on a deepest
+path again (exactly for small subtrees), a tabu list and perturbation. The search runs on one
+persistent tree with incremental depth evaluation (TreeState, DeltaSearch).
+
+Settings
+    Run                   time limit, stop on SIGINT/SIGTERM, instance selection
+    Initial construction  separator candidates: cut vertices, BFS layers, minimum vertex cuts
+                          (FLOW_*), hub removal (HUB_*), look-ahead among the best candidates
+                          (SEP_LOOKAHEAD_*); BALANCE_* limits the largest piece in big components
+    Placement             common-ancestor placement (LCA_MAX_DEGREE) and labelled placer size
+    Moves                 move weights, selection parameters, share of moves on a deepest path
+    Rebuild move          probability, subtree size range, randomisation, exact solver budget
+    Search                objective, tabu list, perturbation, optional repair after each move
+    Delta evaluation      in-place search, its moves, size limit for incremental moves, checks
+"""
+
+import heapq
+import random
+import signal
+import sys
+import time
+from copy import copy, deepcopy
+from itertools import chain
+from math import log, log2
+from operator import itemgetter
+
+time_limit_seconds = 1800
+RUN_UNTIL_SIGNAL = False
+instance_type = 'exact'
+start_instance_index = 23
+end_instance_index = start_instance_index + 1
+recursion_limit = 100000000
+
+initial_constructions = ('insertion', 'separator')
+FLOW_BALANCES = (0.15, 0.3, 0.45)
+FLOW_MIN_COMPONENT = 32
+FLOW_MAX_CUT = 100
+FLOW_AXES = 2
+FLOW_TIME_SHARE = 0.25
+BALANCE_MIN_COMPONENT = 2000
+BALANCE_MAX_PIECE = 0.9
+SEP_LOOKAHEAD_K = 5
+SEP_LOOKAHEAD_MIN = 16
+SEP_LOOKAHEAD_TIME_SHARE = 0.1
+HUB_CANDIDATES = True
+HUB_MIN_RATIO = 3.0
+HUB_MAX_CUT = 2048
+
+LCA_MAX_DEGREE = 8
+LABELED_MIN_NODES = 64
+
 node_type_selection_probability = {'subtree': 10, 'internal': 15, 'leaf': 2.5, 'leafs': 5, 'root': 2.5, 'top': 15,
                                    'bottom': 0, 'level': 0, 'path': 5, 'partial_path': 0, 'partial_path_bottom': 0}
-# order in which the move types are listed for the weighted choice (as in the original chain)
 move_type_order = ('subtree', 'internal', 'leaf', 'root', 'top', 'level', 'path', 'leafs', 'partial_path',
                    'partial_path_bottom', 'bottom')
 random_walk_limit = 0.9
 sub_tree_size_probability = 0.8
 top_max_limit_probability = 0.8
 bottom_depth_max_limit_probability = 0.05
-
-# Initial constructions that get_initial_solution builds; the one with the smallest depth is used.
-#   'insertion': the original greedy insertion in descending degree order
-#   'separator': recursive component splitting with small separators (SeparatorConstruction)
-initial_constructions = ('insertion', 'separator')
-# SeparatorConstruction: balances tried for minimum vertex cuts, and the smallest component size
-# for which they are computed
-FLOW_BALANCES = (0.15, 0.3, 0.45)
-FLOW_MIN_COMPONENT = 32
-FLOW_MAX_CUT = 100  # flow cuts needing more vertices are abandoned (BFS layers cover them)
-FLOW_AXES = 2
-# components larger than BALANCE_MIN_COMPONENT only accept separators whose largest piece is
-# at most BALANCE_MAX_PIECE of the component (keeps the construction fast on huge graphs)
-BALANCE_MIN_COMPONENT = 2000
-BALANCE_MAX_PIECE = 0.9
-# Time limit of a run in seconds (PACE: 30 minutes; a launcher may set it). SeparatorConstruction
-# spends at most FLOW_TIME_SHARE of it on flow cuts and extra BFS axes, then uses BFS layers only.
-time_limit_seconds = 1800
-FLOW_TIME_SHARE = 0.25
-
-# Search control (the original behaviour is the opposite of each default below)
-#   PERTURB_AFTER_IMPROVEMENT: the original also perturbs right after every improvement (the
-#     no-improvement counter is reset to 0 and 0 % 250 == 0); False perturbs only after
-#     number_of_iterations_with_no_improvement iterations without improvement
-#   RUN_UNTIL_SIGNAL: True ignores number_of_iterations and terminate_without_improvement_iterations
-#     and searches until SIGINT/SIGTERM (as in PACE); a launcher that sends the signal sets it
-PERTURB_AFTER_IMPROVEMENT = False
-#   SECONDARY_OBJECTIVE: compare solutions by (depth, number of vertices at the deepest level)
-#     instead of depth only, so moves that thin out the deepest level count as progress
-SECONDARY_OBJECTIVE = True
-#   TABU_FIX: the original checks the key 'node-root' but stores 'node-parent', with a tenure of
-#     0 iterations, so the tabu list never blocks anything; True checks 'node-current parent'
-#     with a tenure of TABU_TENURE iterations
-TABU_FIX = True
-TABU_TENURE = 5
-#   CRITICAL_PROB: probability that the 'leaf', 'internal', 'subtree', 'path', 'partial_path' and
-#     'partial_path_bottom' moves take their nodes from a deepest root-leaf path (only such paths
-#     determine the depth) instead of the original random scan; 0 = original selection
 CRITICAL_PROB = 0.5
-#   REBUILD_PROB: probability of the 'rebuild' move: the subtree below a random node of a deepest
-#     path (REBUILD_MIN_SIZE .. REBUILD_MAX_SIZE vertices) is decomposed again from scratch with
-#     SeparatorConstruction and hung back under the same parent; 0 = no rebuild moves
+
 REBUILD_PROB = 0.2
 REBUILD_MIN_SIZE = 3
 REBUILD_MAX_SIZE = 5000
-#   REBUILD_NOISE: the rebuild move randomizes SeparatorConstruction (BFS axis starts, flow balances
-#     +-0.05, separator costs multiplied by up to 1 + REBUILD_NOISE), so repeated rebuilds of the
-#     same subtree try different decompositions; 0 = deterministic rebuilds
 REBUILD_NOISE = 0.1
-#   REBUILD_BEST_OF_TWO: the rebuild move also builds the subtree with the greedy insertion
-#     construction (on the subgraph) and keeps the shallower of the two
 REBUILD_BEST_OF_TWO = True
-#   REPAIR_AFTER_MOVE: after every move, re-hang the tree so that below every vertex each connected
-#     component of the remaining vertices is its own branch (never deeper; about O(n + m))
-REPAIR_AFTER_MOVE = False
-#   EXACT_MAX_SIZE: the rebuild move decomposes subtrees of at most this many vertices exactly
-#     (minimum depth, ExactTreedepth) when that beats the heuristic, within EXACT_BUDGET search
-#     steps per subtree; 0 = never
 EXACT_MAX_SIZE = 20
 EXACT_BUDGET = 3000
-#   DELTA_SEARCH: run the search on one persistent TreeState (moves change it in place, with undo;
-#     the depth is updated incrementally) instead of copying and re-evaluating the whole tree for
-#     every move. Moves available in this mode: DELTA_MOVES (with their weights) and 'rebuild'.
-#   DELTA_CHECK: after every committed move, recompute everything and validate the tree against
-#     the graph (slow, for testing only)
+
+SECONDARY_OBJECTIVE = True
+TABU_FIX = True
+TABU_TENURE = 5
+PERTURB_AFTER_IMPROVEMENT = False
+REPAIR_AFTER_MOVE = False
+
 DELTA_SEARCH = True
 DELTA_MOVES = ('subtree', 'internal', 'leaf', 'root', 'top', 'path', 'leafs')
-DELTA_CHECK = False
-#   DELTA_BULK_NODES: a 'subtree', 'top', 'path' or 'leafs' move with more vertices than this re-places most of the tree, so it
-#     is made the classic way (copy + move_node with LabeledPlacer) and the TreeState is rebuilt from
-#     the result: incremental height updates do not pay off for such moves
 DELTA_BULK_NODES = 500
-RUN_UNTIL_SIGNAL = False
-
-# Instance selection
-instance_type = 'exact'
-start_instance_index = 23
-end_instance_index = start_instance_index + 1
-recursion_limit = 100000000
+DELTA_CHECK = False
 
 
 class Killer:
+    """Stops the search on SIGINT/SIGTERM and saves the best solution found so far."""
+
     exit_now = False
 
     def __init__(self):
-        self.on_exit = None  # called once, on the first signal (saves the best solution so far)
+        self.on_exit = None
         signal.signal(signal.SIGINT, self.exit)
         signal.signal(signal.SIGTERM, self.exit)
 
     def exit(self, signum, frame):
         first_signal = not self.exit_now
         self.exit_now = True
-        # On large instances a single iteration can take minutes, and PACE kills the solver
-        # 30 s after SIGTERM, so the best solution so far is written right away. The search
-        # then stops at the next move and saves again as before (see ils_algorithm).
         if first_signal and self.on_exit is not None:
             self.on_exit()
 
 
 class Solution:
+    """A decomposition: root, child lists per vertex and depth."""
+
     def __init__(self, _root, _representation, _fitness):
         self.root = _root
         self.representation = copy(_representation)
         self.fitness = _fitness
 
 
-# FastPlacer: nodes with more neighbours than this use link_by_paths instead of link_by_lca
-# (both give the same result; this only affects speed)
-LCA_MAX_DEGREE = 8
-
-# move_node uses LabeledPlacer instead of FastPlacer when it places at least this many nodes
-# (both give the same result; this only affects speed)
-LABELED_MIN_NODES = 64
-
-
 def bfs_levels(representation, root):
-    # levels[d] = the nodes at depth d below root, in breadth-first order (for each node of the
-    # previous level, in order, its children in order). Uses C-level list operations.
     levels = list()
     level = [root]
     while len(level) > 0:
@@ -152,10 +119,6 @@ def bfs_levels(representation, root):
 
 
 def solution_levels(s):
-    # The breadth-first levels of solution s: levels[d] lists the nodes at depth d in exactly the
-    # order the original Queue-based loops produce them (for each node of the previous level, in
-    # order, its children in order). A solution's representation is never modified after it is
-    # created, so this is computed once per representation and cached on the solution object.
     cache = getattr(s, 'levels_cache', None)
     if cache is None or cache[0] is not s.representation:
         cache = (s.representation, bfs_levels(s.representation, s.root))
@@ -164,16 +127,8 @@ def solution_levels(s):
 
 
 class TreeState:
-    # A rooted tree that is changed in place, keeping for every vertex v
-    #   height[v]: number of levels in the subtree of v (a leaf has height 1)
-    #   count[v]:  number of leaves of that subtree at its maximum depth
-    # so that the depth of the tree is height[root] and the number of vertices on its deepest level
-    # is count[root], without recomputing anything from scratch (delta evaluation).
-    # Every change is made of two primitives, cut(v) (detach v with its subtree from its parent)
-    # and link(v, p) (attach the detached v as the last child of p); after each, heights are
-    # recomputed upwards from the changed vertex and the update stops where nothing changes.
-    # Each primitive is recorded in an undo log, so rollback(checkpoint) restores the tree
-    # exactly (including the order of the children lists).
+    """Persistent tree with per-vertex height and deepest-leaf count, and an undo log."""
+
     def __init__(self, representation, root):
         n = len(representation)
         self.children = [list(child_list) for child_list in representation]
@@ -189,9 +144,7 @@ class TreeState:
             for v in level:
                 self.recompute(v)
 
-    # ---- heights
     def recompute(self, v):
-        # Recompute height[v] and count[v] from the children of v. Returns True if they changed.
         height, count = self.height, self.count
         best = 0
         total = 0
@@ -226,7 +179,6 @@ class TreeState:
     def score(self):
         return self.height[self.root], self.count[self.root]
 
-    # ---- primitives (recorded in the undo log)
     def cut(self, v):
         p = self.parent[v]
         siblings = self.children[p]
@@ -250,7 +202,6 @@ class TreeState:
         self.root = v
 
     def move_children(self, source, target):
-        # all children of 'source' become children of 'target' (appended, in order), in one step
         moved = self.children[source]
         if not moved:
             return
@@ -265,7 +216,6 @@ class TreeState:
         self.update_upwards(target)
 
     def clear_children(self, v):
-        # detach all children of v (each keeps its own subtree), in one step
         removed = self.children[v]
         if not removed:
             return
@@ -276,7 +226,6 @@ class TreeState:
         self.log.append(('clear', v, removed))
         self.update_upwards(v)
 
-    # ---- undo
     def checkpoint(self):
         return len(self.log)
 
@@ -313,24 +262,18 @@ class TreeState:
                 self.root = entry[1]
 
     def commit(self):
-        # forget the undo information (the current tree is kept)
         del self.log[:]
 
-    # ---- operations used by the moves
     def splice_out(self, v):
-        # v leaves the tree; its children go to v's parent (in their order, at the end)
         p = self.parent[v]
         self.move_children(v, p)
         self.cut(v)
 
     def insert_above_children(self, v, p):
-        # the detached leaf v becomes the only child of p and takes over all children of p
         self.move_children(p, v)
         self.link(v, p)
 
     def deepest_path(self, rng=random):
-        # a root-leaf path of maximum length: from the root, step into a random child of
-        # maximum height
         height = self.height
         v = self.root
         path = [v]
@@ -342,11 +285,9 @@ class TreeState:
         return path
 
     def snapshot(self):
-        # the current tree as a representation (list of child lists) and its root
         return [list(child_list) for child_list in self.children], self.root
 
     def check(self):
-        # Recompute everything from scratch and compare (for testing). Returns a list of problems.
         problems = list()
         n = len(self.children)
         for v in range(n):
@@ -375,27 +316,17 @@ class TreeState:
 
 
 class FastPlacer:
-    # Places nodes into 'representation' exactly as
-    #     ils.place_node(representation, root, root, node)
-    # would (same node_to_link, same insertion, same list orders), but without traversing the
-    # whole tree for every node: only the positions of the tree neighbours of 'node' matter
-    # (see place).
-    #
-    # It keeps, for the current state of 'representation':
-    #   owner[x]   = the index of the child list that contains x (-1 if none); this is also what
-    #                find_non_root_parent_node returns, because no node is in two lists
-    #   in_tree[x] = x is reachable from root (these are the nodes find_node_to_link visits)
-    # If the representation is ever not a forest (a node in two child lists, or the root inside
-    # a child list), it switches off and simply calls the original functions.
+    """Places vertices into a decomposition below the common ancestor of their neighbours."""
+
     def __init__(self, ils, representation, root):
         self.ils = ils
         self.rep = representation
         self.root = root
         n = len(representation)
-        self.mark_a = [0] * n  # marks used by lowest_common_ancestor and link_by_paths
-        self.mark_b = [0] * n  # marks used by lowest_common_ancestor
-        self.s_count = [0] * n  # used by link_by_paths
-        self.s_child = [0] * n  # used by link_by_paths
+        self.mark_a = [0] * n
+        self.mark_b = [0] * n
+        self.s_count = [0] * n
+        self.s_child = [0] * n
         self.stamp = 0
         self.rebuild()
 
@@ -407,14 +338,13 @@ class FastPlacer:
             self.valid = False
             return
         self.valid = True
-        in_tree = [False] * len(rep)  # the nodes reachable from the root (a tree here: valid)
+        in_tree = [False] * len(rep)
         for level in bfs_levels(rep, self.root):
             for x in level:
                 in_tree[x] = True
         self.in_tree = in_tree
 
     def remove_from_parent(self, node):
-        # Same as:  current_parent = find_non_root_parent_node(rep, node); rep[current_parent].remove(node)
         rep = self.rep
         if not self.valid:
             current_parent = self.ils.find_non_root_parent_node(rep, node)
@@ -423,7 +353,7 @@ class FastPlacer:
         current_parent = self.owner[node]
         rep[current_parent].remove(node)
         self.owner[node] = -1
-        if self.in_tree[node]:  # 'node' and its subtree are no longer reachable from the root
+        if self.in_tree[node]:
             in_tree = self.in_tree
             stack = [node]
             while stack:
@@ -435,24 +365,12 @@ class FastPlacer:
         rep = self.rep
         root = self.root
         if not self.valid or node == root or self.in_tree[node] or self.owner[node] != -1:
-            # Unusual state: use the original function, then recompute the bookkeeping
             self.ils.place_node(rep, root, root, node)
             if self.valid:
                 self.rebuild()
             return
         owner = self.owner
         in_tree = self.in_tree
-        # find_node_to_link starts at the root and goes down while exactly one child's subtree
-        # contains a reachable neighbour of 'node' (the root itself is never tested for
-        # adjacency). Where it stops depends only on the set N of those neighbours:
-        #   - if N is empty: the root, not internal
-        #   - if all of N lies on one root-leaf path: the deepest node of N, not internal
-        #   - otherwise: the first node where two branches containing nodes of N separate,
-        #     i.e. the lowest common ancestor of the branching nodes, internal
-        # Two equivalent ways of computing it are used: for a node with few neighbours, adding
-        # the neighbours one at a time with lowest common ancestor queries (cost: the distances
-        # to the ancestors, not the depth of the tree); for a node with many neighbours,
-        # link_by_paths, which walks each path to the root only once.
         neighbours = self.ils.adjacency_list[node]
         if len(neighbours) > LCA_MAX_DEGREE:
             node_to_link, is_internal_node = self.link_by_paths(neighbours)
@@ -462,14 +380,13 @@ class FastPlacer:
             child_list = rep[node_to_link]
             rep[node_to_link] = list()
             rep[node_to_link].append(node)
-            for c in rep[node]:  # these old children of 'node' are no longer in any list
+            for c in rep[node]:
                 owner[c] = -1
             rep[node] = list(child_list)
             for c in child_list:
                 owner[c] = node
         else:
             rep[node_to_link].append(node)
-            # 'node' keeps its own child list, so its subtree (if any) becomes reachable
             stack = list(rep[node])
             while stack:
                 x = stack.pop()
@@ -487,28 +404,23 @@ class FastPlacer:
             if not in_tree[u] or u == root:
                 continue
             if node_to_link == -1:
-                node_to_link = u  # first neighbour: the deepest node of N so far
+                node_to_link = u
                 continue
-            l = self.lowest_common_ancestor(u, node_to_link)
+            lca = self.lowest_common_ancestor(u, node_to_link)
             if is_internal_node:
-                # N lies on the path down to node_to_link and in >= 2 of its child subtrees
-                if l != node_to_link and l != u:
-                    node_to_link = l  # u branches off higher up: a new, higher branching point
+                if lca != node_to_link and lca != u:
+                    node_to_link = lca
             else:
-                # N lies on the path from the root down to node_to_link
-                if l == node_to_link:
-                    node_to_link = u  # u is below: the path gets longer
-                elif l != u:
-                    node_to_link = l  # u is on another branch: l is where they separate
+                if lca == node_to_link:
+                    node_to_link = u
+                elif lca != u:
+                    node_to_link = lca
                     is_internal_node = True
         if node_to_link == -1:
             node_to_link = root
         return node_to_link, is_internal_node
 
     def link_by_paths(self, neighbours):
-        # S = the union of the paths from the root to the reachable neighbours. Built by walking
-        # up from each neighbour, stopping at the first node already in S; then go down from
-        # the root while the current node has exactly one child in S.
         owner = self.owner
         in_tree = self.in_tree
         root = self.root
@@ -544,9 +456,6 @@ class FastPlacer:
         return x, s_count[x] >= 2
 
     def lowest_common_ancestor(self, a, b):
-        # Both a and b are reachable from the root. Walk up from a and b in turn, marking the
-        # visited nodes; the first node one walk reaches that the other has already visited is
-        # the lowest common ancestor. The cost is proportional to the distance from a and b to it.
         if a == b:
             return a
         owner = self.owner
@@ -568,21 +477,10 @@ class FastPlacer:
 
 
 class LabeledPlacer(FastPlacer):
-    # Same results as FastPlacer (and therefore as place_node), for placing MANY nodes into a
-    # deep tree. FastPlacer finds lowest common ancestors by walking up the tree, which costs
-    # time proportional to the depth. Here, in addition:
-    #   - every reachable node v has two tokens, open (2v) and close (2v+1), in a list that
-    #     holds the pre-order of the tree; u is an ancestor of v (or v itself) exactly when
-    #     u's open..close interval contains v's. Each token has an integer label that grows
-    #     along the list, so the ancestor test is two comparisons. New tokens get a label
-    #     between their neighbours; when there is no room, a small range is relabelled.
-    #   - every node has a random level (from a private generator, so the solver's own random
-    #     sequence is not touched) and a jump pointer to its nearest ancestor of higher level,
-    #     as in a skip list, so the lowest common ancestor is found in about log(depth) steps.
-    #     Inserting a node between a parent and its children keeps every jump pointer pointing
-    #     to an ancestor, so the search stays correct (only its speed depends on the pointers).
+    """FastPlacer with Euler-tour labels for fast ancestor tests on large trees."""
+
     LABEL_LIMIT = 1 << 62
-    DENSITY_BASE = 1.4  # list-labelling parameter (affects only speed)
+    DENSITY_BASE = 1.4
 
     def rebuild(self):
         FastPlacer.rebuild(self)
@@ -600,10 +498,9 @@ class LabeledPlacer(FastPlacer):
         level = self.node_levels(n)
         jump = [0] * n
         owner = self.owner
-        # Pre-order (open/close tokens) of the reachable tree, with depths and jump pointers
         order = [self.head]
         jump[root] = root
-        stack = [~root, root]  # ~v: close token of v
+        stack = [~root, root]
         while stack:
             v = stack.pop()
             if v < 0:
@@ -634,9 +531,6 @@ class LabeledPlacer(FastPlacer):
         self.lab, self.nxt, self.prv, self.level, self.jump = lab, nxt, prv, level, jump
 
     def node_levels(self, n):
-        # Random skip-list levels (P(level >= k) = 2^-k), from a private generator with a fixed
-        # seed (computed once per solver), so the solver's own random sequence is not touched;
-        # the root gets the highest level so every search ends there.
         base = getattr(self.ils, 'skip_list_levels', None)
         if base is None or len(base) != n:
             rng = random.Random(20201)
@@ -663,8 +557,6 @@ class LabeledPlacer(FastPlacer):
         prv[b] = new
 
     def relabel(self, t):
-        # Find the smallest aligned label range [base, base + 2^j) around lab[t] that is sparse
-        # enough, and spread its tokens evenly over it.
         lab, nxt, prv = self.lab, self.nxt, self.prv
         x = lab[t]
         first = last = t
@@ -701,16 +593,10 @@ class LabeledPlacer(FastPlacer):
             y = nxt[y]
 
     def is_ancestor(self, a, b):
-        # a is an ancestor of b, or a == b
         lab = self.lab
         return lab[2 * a] <= lab[2 * b] and lab[2 * b + 1] <= lab[2 * a + 1]
 
     def lca(self, a, b):
-        # Climb from a: take a's jump when it stays below the answer, otherwise step to the
-        # parent. Nodes inserted later between a and its jump target make the jump longer than
-        # intended, so when a jump goes too far it is first recomputed from the parent (the
-        # nearest ancestor of higher level, using the current pointers). Any ancestor is a valid
-        # jump target, so this only affects the speed of later searches.
         lab = self.lab
         jump = self.jump
         owner = self.owner
@@ -739,7 +625,6 @@ class LabeledPlacer(FastPlacer):
         root = self.root
         if not self.valid or node == root or self.in_tree[node] or self.owner[node] != -1 \
                 or len(rep[node]) != 0:
-            # Unusual state: use the original function, then recompute everything
             self.ils.place_node(rep, root, root, node)
             if self.valid:
                 self.rebuild()
@@ -747,7 +632,6 @@ class LabeledPlacer(FastPlacer):
         owner = self.owner
         in_tree = self.in_tree
         is_ancestor = self.is_ancestor
-        # Same rule as FastPlacer.link_by_lca, with constant-time ancestor tests
         node_to_link = -1
         is_internal_node = False
         for u in self.ils.adjacency_list[node]:
@@ -769,7 +653,6 @@ class LabeledPlacer(FastPlacer):
                     is_internal_node = True
         if node_to_link == -1:
             node_to_link = root
-        # Insert exactly as place_node does, and update the bookkeeping
         x = node_to_link
         level, jump = self.level, self.jump
         w = x
@@ -784,7 +667,6 @@ class LabeledPlacer(FastPlacer):
             rep[node] = list(child_list)
             for c in child_list:
                 owner[c] = node
-            # node's interval: right after x's open token, up to right before x's close token
             self.insert_after(2 * x, 2 * node)
             self.insert_after(self.prv[2 * x + 1], 2 * node + 1)
         else:
@@ -795,8 +677,6 @@ class LabeledPlacer(FastPlacer):
         in_tree[node] = True
 
     def remove_from_parent(self, node):
-        # Same as FastPlacer.remove_from_parent. A reachable leaf is removed in place (its two
-        # tokens leave the list); anything else falls back to recomputing everything.
         rep = self.rep
         if not self.valid or not self.in_tree[node] or len(rep[node]) != 0:
             FastPlacer.remove_from_parent(self, node)
@@ -815,7 +695,6 @@ class LabeledPlacer(FastPlacer):
 
 
 def forest_depth(parent):
-    # Depth (number of levels) of a forest given by a parent array (-1 for the roots)
     n = len(parent)
     depth = [0] * n
     best = 0
@@ -835,16 +714,14 @@ def forest_depth(parent):
 
 
 class ExactBudgetExceeded(Exception):
+    """Raised when the exact solver runs out of its step budget."""
+
     pass
 
 
 class ExactTreedepth:
-    # Minimum-depth treedepth decomposition of a small graph (vertices 0 .. k-1), by deciding
-    # "depth <= d?" for increasing d. Vertex sets are bitmasks. A disconnected set needs each
-    # component to fit; a connected set needs a vertex v on top with the rest fitting in d - 1.
-    # Pruning: a set of n vertices with depth <= d has at most n * (d - 1) edges (every vertex is
-    # adjacent only to its at most d - 1 ancestors). Results are memoized per (set, d). The
-    # search gives up (returns None) after 'budget' decisions.
+    """Exact treedepth decomposition of small graphs by branch and bound."""
+
     def __init__(self, local_adjacency, budget):
         self.k = len(local_adjacency)
         self.adj = [0] * self.k
@@ -881,7 +758,6 @@ class ExactTreedepth:
         return result
 
     def fits(self, mask, d):
-        # Can G[mask] be decomposed with depth <= d? (raises ExactBudgetExceeded when out of budget)
         n = bin(mask).count('1')
         if n <= d:
             return True
@@ -913,10 +789,8 @@ class ExactTreedepth:
         return result
 
     def build(self, mask, d, parent, above):
-        # Writes a decomposition of G[mask] with depth <= d (known to exist) into parent
         for comp in self.components(mask):
             if bin(comp).count('1') <= d:
-                # small enough for a chain: any order works
                 p = above
                 for v in self.vertices(comp):
                     parent[v] = p
@@ -929,7 +803,6 @@ class ExactTreedepth:
                     break
 
     def solve(self, upper):
-        # A parent array of depth < upper, or None if there is none (or the budget ran out)
         full = (1 << self.k) - 1
         try:
             d = 1
@@ -945,31 +818,25 @@ class ExactTreedepth:
 
 
 class SeparatorConstruction:
-    # Builds a treedepth decomposition by recursive component splitting: for each connected
-    # component choose a separator S, stack S as a chain on top, then recurse into the connected
-    # components of what is left. Separator candidates per component (lowest cost wins):
-    #   - one vertex: the vertex whose removal leaves the smallest largest piece (exact, from one
-    #     DFS computing articulation points and subtree sizes)
-    #   - refined BFS layers: BFS from a far-away vertex; of layer i only the vertices with a
-    #     neighbour in layer i+1 are needed to cut the layers below i from those above
-    # cost(S) = |S| / log2(component size / largest piece left): separator vertices spent per
-    # halving of the component. If nothing separates, the highest-degree vertex is used.
-    def __init__(self, adjacency_list, n_nodes, flow_deadline=None, rng=None):
+    """Recursive decomposition by small separators of each connected component."""
+
+    def __init__(self, adjacency_list, n_nodes, flow_deadline=None, rng=None, lookahead_deadline=None):
         adj = list()
         for v in range(n_nodes):
             adj.append(list(set(u for u in adjacency_list[v] if u != v)))
         self.adj = adj
-        self.mark = [0] * n_nodes   # mark[v] == stamp  <=>  v is in the current vertex set
-        self.aux = [0] * n_nodes    # visited marks / component ids
+        self.mark = [0] * n_nodes
+        self.aux = [0] * n_nodes
         self.level = [0] * n_nodes
-        self.disc = [0] * n_nodes   # DFS discovery times (global clock, never reset)
+        self.disc = [0] * n_nodes
         self.low = [0] * n_nodes
         self.size = [0] * n_nodes
         self.clock = 0
-        self.flow_deadline = flow_deadline  # time.time() after which no more flow cuts are made
+        self.flow_deadline = flow_deadline
         self.use_flows = True
-        self.rng = rng  # if given: randomized choices (see REBUILD_NOISE)
+        self.rng = rng
         self.stamp = 0
+        self.lookahead_deadline = lookahead_deadline
 
     def noisy(self, cost):
         rng = self.rng
@@ -1022,7 +889,6 @@ class SeparatorConstruction:
             levels.append(nxt)
 
     def cut_vertex(self, comp, inset):
-        # The vertex whose removal leaves the smallest largest piece, and that piece's size
         adj, mark, disc, low, size = self.adj, self.mark, self.disc, self.low, self.size
         c = len(comp)
         base = self.clock
@@ -1031,7 +897,7 @@ class SeparatorConstruction:
         disc[root] = low[root] = self.clock
         size[root] = 1
         stack = [(root, -1, iter(adj[root]))]
-        separated = {}  # v -> (total size of pieces cut off below v, largest of them)
+        separated = {}
         best_v, best_piece = root, c - 1
         while stack:
             v, pv, it = stack[-1]
@@ -1065,10 +931,6 @@ class SeparatorConstruction:
         return best_v, best_piece
 
     def flow_graph(self, comp, inset):
-        # The component as a flow network: each vertex v (local index i) is split into in-node
-        # 2i and out-node 2i+1 joined by an arc of capacity 1 (arc number internal[i]); every
-        # edge {v, w} gives arcs v_out -> w_in and w_out -> v_in of unbounded capacity. Built
-        # once per component and reused for every cut computed in it.
         adj, mark = self.adj, self.mark
         c = len(comp)
         idx = dict()
@@ -1100,10 +962,6 @@ class SeparatorConstruction:
         return idx, head, to, cap, link, internal, big
 
     def min_vertex_cut(self, comp, graph, source, sink, limit):
-        # Minimum set of vertices outside the vertex sets 'source' and 'sink' that separates
-        # them inside the component (max-flow by shortest augmenting paths; vertices of the two
-        # sets have unbounded capacity). Returns (cut, source side size, sink side size), the
-        # sides without the cut, or None as soon as the cut would need more than 'limit' vertices.
         idx, head, to, base_cap, link, internal, big = graph
         c = len(comp)
         cap = list(base_cap)
@@ -1149,7 +1007,6 @@ class SeparatorConstruction:
                 cap[e] -= 1
                 cap[e ^ 1] += 1
                 w = to[e ^ 1]
-        # pred_edge of the last (failed) search: != -1 means reachable from the source
         cut = [comp[i] for i in range(c) if pred_edge[2 * i] != -1 and pred_edge[2 * i + 1] == -1]
         source_side = sum(1 for i in range(c) if pred_edge[2 * i + 1] != -1)
         sink_side = c - source_side - len(cut)
@@ -1161,17 +1018,21 @@ class SeparatorConstruction:
         inset = self.new_stamp()
         for v in comp:
             mark[v] = inset
-        # in large components only separators that leave pieces of at most BALANCE_MAX_PIECE * c
-        # are used (otherwise the recursion can take a whole pass to shave off a few vertices)
         allowed = BALANCE_MAX_PIECE * c if c > BALANCE_MIN_COMPONENT else c - 1
-        best = None  # (cost, separator)
+        best = None
+        candidates = list()
         v, largest = self.cut_vertex(comp, inset)
         if largest == 0:
             return [v]
         if largest <= allowed:
             best = (self.noisy(1.0 / log2(c / largest)), [v])
+            candidates.append(best)
+        if HUB_CANDIDATES and self.use_flows and c >= FLOW_MIN_COMPONENT:
+            for candidate in self.hub_candidates(comp, inset, allowed):
+                candidates.append(candidate)
+                if best is None or candidate[0] < best[0]:
+                    best = candidate
         graph = None
-        # one BFS axis per start vertex (FLOW_AXES); each gives layer and flow candidates
         use_flows = self.use_flows and c >= FLOW_MIN_COMPONENT
         if self.rng is not None:
             starts = [comp[self.rng.randrange(c)] for i in range(FLOW_AXES if use_flows else 1)]
@@ -1190,10 +1051,9 @@ class SeparatorConstruction:
                 if min(above, below) <= 0 or not sep or max(above, below) > allowed:
                     continue
                 cost = self.noisy(len(sep) / log2(c / max(above, below)))
+                candidates.append((cost, sep))
                 if best is None or cost < best[0]:
                     best = (cost, sep)
-            # minimum vertex cuts between the first and the last BFS layers (FLOW_BALANCES of the
-            # vertices on each side); never larger than any layer in between, often much smaller
             if use_flows and len(levels) >= 3:
                 sizes = [len(layer) for layer in levels]
                 balances = FLOW_BALANCES if self.rng is None else \
@@ -1223,19 +1083,137 @@ class SeparatorConstruction:
                     if not cut or min(side_a, side_b) <= 0 or max(side_a, side_b) > allowed:
                         continue
                     cost = self.noisy(len(cut) / log2(c / max(side_a, side_b)))
+                    candidates.append((cost, cut))
                     if best is None or cost < best[0]:
                         best = (cost, cut)
         if best is None:
             return [max(comp, key=lambda x: sum(1 for y in adj[x] if mark[y] == inset))]
+        if SEP_LOOKAHEAD_K > 1 and self.lookahead_deadline is not None and c >= SEP_LOOKAHEAD_MIN \
+                and len(candidates) > 1 and time.time() < self.lookahead_deadline:
+            chosen = self.lookahead(comp, candidates)
+            if chosen is not None:
+                return chosen
         return best[1]
 
+    def hub_candidates(self, comp, inset, allowed):
+        adj, mark, aux = self.adj, self.mark, self.aux
+        c = len(comp)
+        degree = dict()
+        total = 0
+        top = 0
+        for v in comp:
+            d = 0
+            for y in adj[v]:
+                if mark[y] == inset:
+                    d += 1
+            degree[v] = d
+            total += d
+            if d > top:
+                top = d
+        if top < HUB_MIN_RATIO * total / c:
+            return list()
+        heap = [(-d, v) for v, d in degree.items()]
+        heapq.heapify(heap)
+        removed = set()
+        order = list()
+        result = list()
+        checkpoint = 1
+        limit = min(HUB_MAX_CUT, c - 2)
+        while heap and len(order) < limit:
+            d, v = heapq.heappop(heap)
+            if v in removed or -d != degree[v]:
+                continue
+            removed.add(v)
+            order.append(v)
+            for y in adj[v]:
+                if mark[y] == inset and y not in removed:
+                    degree[y] -= 1
+                    heapq.heappush(heap, (-degree[y], y))
+            if len(order) == checkpoint:
+                checkpoint *= 2
+                seen = self.new_stamp()
+                largest = 0
+                pieces = 0
+                for s in comp:
+                    if s in removed or aux[s] == seen:
+                        continue
+                    pieces += 1
+                    aux[s] = seen
+                    stack = [s]
+                    size = 0
+                    while stack:
+                        x = stack.pop()
+                        size += 1
+                        for y in adj[x]:
+                            if mark[y] == inset and aux[y] != seen and y not in removed:
+                                aux[y] = seen
+                                stack.append(y)
+                    if size > largest:
+                        largest = size
+                if pieces >= 2 and 0 < largest <= allowed:
+                    result.append((self.noisy(len(order) / log2(c / largest)), list(order)))
+        return result
+
+    def lookahead(self, comp, candidates):
+        candidates.sort(key=lambda e: e[0])
+        seen = set()
+        chosen = None
+        chosen_depth = None
+        evaluated = 0
+        for cost, sep in candidates:
+            key = frozenset(sep)
+            if key in seen:
+                continue
+            seen.add(key)
+            cap = None if chosen_depth is None else chosen_depth - len(sep)
+            d = self.quick_depth(comp, sep, cap)
+            if d is None:
+                if time.time() >= self.lookahead_deadline:
+                    return chosen if evaluated >= 2 else None
+            elif chosen_depth is None or len(sep) + d < chosen_depth:
+                chosen, chosen_depth = sep, len(sep) + d
+            evaluated += 1
+            if evaluated >= SEP_LOOKAHEAD_K:
+                break
+        return chosen
+
+    def quick_depth(self, comp, sep, cap=None):
+        saved = self.use_flows, self.lookahead_deadline
+        deadline = self.lookahead_deadline
+        self.use_flows = False
+        self.lookahead_deadline = None
+        try:
+            removed = self.new_stamp()
+            for v in sep:
+                self.mark[v] = removed
+            rest = [x for x in comp if self.mark[x] != removed]
+            work = [(0, piece) for piece in self.components(rest)]
+            depth = 0
+            steps = 0
+            while work:
+                d, piece = work.pop()
+                if len(piece) == 1:
+                    depth = max(depth, d + 1)
+                else:
+                    steps += 1
+                    if steps % 64 == 0 and time.time() >= deadline:
+                        return None
+                    s = self.best_separator(piece)
+                    nd = d + len(s)
+                    depth = max(depth, nd)
+                    if len(s) < len(piece):
+                        removed = self.new_stamp()
+                        for v in s:
+                            self.mark[v] = removed
+                        for q in self.components([x for x in piece if self.mark[x] != removed]):
+                            work.append((nd, q))
+                if cap is not None and depth >= cap:
+                    return None
+            return depth
+        finally:
+            self.use_flows, self.lookahead_deadline = saved
+
     def normalize(self, parent):
-        # Re-hangs a decomposition (parent array of a forest) so that below every vertex each
-        # connected component of the remaining vertices is its own branch, keeping the
-        # top-to-bottom order of the vertices. The depth never increases. This is the elimination
-        # tree of the order "by depth": process the vertices bottom-up, and every already
-        # processed piece adjacent to v (union-find, keeping each piece's topmost vertex) is
-        # hung below v. Cost about O(m), whatever the depth.
         adj = self.adj
         n = len(adj)
         depth = [0] * n
@@ -1276,7 +1254,6 @@ class SeparatorConstruction:
         return new_parent
 
     def build(self):
-        # Returns the parent array of a decomposition (a forest: -1 marks the roots)
         return self.normalize(self.build_raw())
 
     def build_raw(self):
@@ -1289,7 +1266,7 @@ class SeparatorConstruction:
                 parent[comp[0]] = above
                 continue
             if self.use_flows and self.flow_deadline is not None and time.time() > self.flow_deadline:
-                self.use_flows = False  # out of time for flow cuts: BFS layers only from now on
+                self.use_flows = False
             sep = self.best_separator(comp)
             p = above
             for v in sep:
@@ -1307,18 +1284,15 @@ class SeparatorConstruction:
 
 
 class DeltaSearch:
-    # The iterated local search of IteratedLocalSearch.ils_algorithm, run on one persistent
-    # TreeState. A move changes the tree in place; it is kept (commit) if the score (depth,
-    # vertices on the deepest level) does not get worse, otherwise undone (rollback). The whole
-    # tree is only copied when a new best solution is found and when the perturbation restarts
-    # from the best solution.
+    """The iterated local search on one persistent TreeState with incremental evaluation."""
+
     def __init__(self, ils, solution):
         self.ils = ils
         self.adj = ils.adjacency_list
         n = ils.n_nodes
         self.n = n
         self.t = TreeState(solution.representation, solution.root)
-        self.floating = [False] * n   # vertices taken out of the tree and waiting to be placed
+        self.floating = [False] * n
         self.mark_a = [0] * n
         self.mark_b = [0] * n
         self.s_count = [0] * n
@@ -1327,7 +1301,6 @@ class DeltaSearch:
         self.moves = [m for m in DELTA_MOVES if node_type_selection_probability.get(m, 0) > 0]
         self.move_counts = dict()
 
-    # ---- placement (same rule as place_node / FastPlacer, on the persistent tree)
     def lowest_common_ancestor(self, a, b):
         if a == b:
             return a
@@ -1348,7 +1321,6 @@ class DeltaSearch:
                 b = parent[b]
 
     def link_point(self, v):
-        # where v goes: (node_to_link, is_internal_node), see FastPlacer.place
         root = self.t.root
         floating = self.floating
         neighbours = [u for u in self.adj[v] if not floating[u] and u != root and u != v]
@@ -1388,14 +1360,14 @@ class DeltaSearch:
             if node_to_link == -1:
                 node_to_link = u
                 continue
-            l = self.lowest_common_ancestor(u, node_to_link)
+            lca = self.lowest_common_ancestor(u, node_to_link)
             if internal:
-                if l != node_to_link and l != u:
-                    node_to_link = l
-            elif l == node_to_link:
+                if lca != node_to_link and lca != u:
+                    node_to_link = lca
+            elif lca == node_to_link:
                 node_to_link = u
-            elif l != u:
-                node_to_link = l
+            elif lca != u:
+                node_to_link = lca
                 internal = True
         if node_to_link == -1:
             return root, False
@@ -1410,7 +1382,6 @@ class DeltaSearch:
         self.floating[v] = False
 
     def isolate(self, vertices):
-        # take the (already detached) vertices fully apart: no edges among them any more
         t = self.t
         for v in vertices:
             t.clear_children(v)
@@ -1428,7 +1399,6 @@ class DeltaSearch:
                 return None
         return result
 
-    # ---- moves
     def apply(self, nodes, kind):
         t = self.t
         if kind == 'leaf':
@@ -1459,9 +1429,6 @@ class DeltaSearch:
             for v in self.ils.get_ordered_node_list(list(nodes)):
                 self.place(v)
         elif kind == 'top':
-            # nodes: the vertices of the first k levels (breadth-first order). The vertices of
-            # level k become the new top: one of them is the new root, the others its children;
-            # then the top vertices are placed again (same as move_node 'top')
             top_set = set(nodes)
             pretenders = list()
             for v in reversed(nodes):
@@ -1481,10 +1448,6 @@ class DeltaSearch:
             for v in self.ils.get_ordered_node_list(list(nodes)):
                 self.place(v)
         elif kind == 'path':
-            # nodes: a root-leaf path. At every path vertex the side branches are joined into one
-            # (a random side child takes the others as children); these joined branches form a
-            # chain that becomes the new tree, then the path vertices are placed again
-            # (same as move_node 'path')
             new_root = -1
             parent_to_link = -1
             for i in range(len(nodes) - 1):
@@ -1507,9 +1470,6 @@ class DeltaSearch:
             for v in self.ils.get_ordered_node_list(list(nodes)):
                 self.place(v)
         elif kind == 'leafs':
-            # nodes: leaves that are not adjacent to their parent; each one is taken out and placed
-            # again, one after the other (same as move_node 'leafs'). A vertex that got children
-            # from an earlier placement is spliced out instead (its children stay)
             for v in self.ils.get_ordered_node_list(list(nodes)):
                 if v == t.root:
                     continue
@@ -1527,7 +1487,6 @@ class DeltaSearch:
             t.cut(top)
             for v in vertices:
                 t.clear_children(v)
-            # link the new forest bottom-up while it is detached, then hang its roots below p
             kids = dict()
             roots = list()
             for v in vertices:
@@ -1548,8 +1507,6 @@ class DeltaSearch:
                 t.link(r, p)
 
     def try_move(self, nodes, kind, accept):
-        # Make the move; keep it if accept(score before, score after), otherwise undo it.
-        # Returns True if it was kept.
         t = self.t
         before = t.score()
         if kind in ('subtree', 'top', 'path', 'leafs') and len(nodes) > DELTA_BULK_NODES:
@@ -1568,10 +1525,7 @@ class DeltaSearch:
         t.rollback(cp)
         return False
 
-    # ---- selection helpers for the multi-vertex moves
     def top_nodes(self):
-        # the vertices of the first k levels, k random in [2, depth * top_max_limit_probability]
-        # (as get_top_nodes); None if that range is empty or the top would be the whole tree
         upper = int(self.t.depth() * top_max_limit_probability)
         if upper < 2:
             return None
@@ -1600,7 +1554,6 @@ class DeltaSearch:
         return path
 
     def longer_path(self):
-        # the longest of several random root-leaf walks (as get_longer_path_nodes)
         result = self.random_path()
         for i in range(random.randrange(1, self.ils.max_number_of_paths)):
             p = self.random_path()
@@ -1609,7 +1562,6 @@ class DeltaSearch:
         return result
 
     def unrelated_leaves(self):
-        # leaves not adjacent to their parent (as get_leaf_nodes_with_non_related_parent)
         t = self.t
         children, parent, adj = t.children, t.parent, self.adj
         result = list()
@@ -1618,7 +1570,6 @@ class DeltaSearch:
                 result.append(v)
         return result
 
-    # ---- selection
     def select(self, iteration_counter):
         t = self.t
         ils = self.ils
@@ -1668,7 +1619,7 @@ class DeltaSearch:
                 nodes = self.unrelated_leaves()
                 if not nodes:
                     continue
-            else:  # subtree
+            else:
                 top = ils.get_sub_tree_nodes(t.children, t.depth(), t.root, t.parent,
                                              path[-1] if critical else None)[0]
                 if top == t.root:
@@ -1687,7 +1638,6 @@ class DeltaSearch:
             return nodes, kind
         return None, None
 
-    # ---- search
     def snapshot_solution(self):
         representation, root = self.t.snapshot()
         s = Solution(root, representation, self.t.depth())
@@ -1719,7 +1669,8 @@ class DeltaSearch:
     def perturb(self, iteration_counter, iteration_no_improvement_counter):
         ils = self.ils
         self.t = TreeState(ils.best_so_far.representation, ils.best_so_far.root)
-        additional = int(log(int(1 + iteration_no_improvement_counter / ils.number_of_iterations_with_no_improvement), 2))
+        stagnation = iteration_no_improvement_counter / ils.number_of_iterations_with_no_improvement
+        additional = int(log(int(1 + stagnation), 2))
         deprecation = ils.perturbed_solution_deprecation_percentage - additional / 100
         for i in range(ils.minimal_perturb_intensity + additional):
             if ils.killer.exit_now:
@@ -1773,6 +1724,8 @@ class DeltaSearch:
 
 
 class IteratedLocalSearch:
+    """Instance loading, initial solutions, moves and the classic search loop."""
+
     def __init__(self, file_name):
         self.n_list = list()
         self.e_list = list()
@@ -1791,7 +1744,7 @@ class IteratedLocalSearch:
         self.max_number_of_paths = 50
         self.max_number_of_paths_list = [30, 40, 50, 60, 70, 80, 90, 100]
         self.max_partial_path_length_percentage = 0.9
-        self.minimal_perturb_intensity = int(1.5 * log(self.n_nodes * self.n_edges,2))
+        self.minimal_perturb_intensity = int(1.5 * log(self.n_nodes * self.n_edges, 2))
         self.terminate_without_improvement_iterations = 10000
         if self.fully_random_initial_solution:
             self.number_of_edges_list = random.sample(range(0, self.n_nodes), self.n_nodes)
@@ -1822,9 +1775,8 @@ class IteratedLocalSearch:
                     new_solution_node_list = selected_nodes
                 tweak_counter += 1
                 if killer.exit_now:
-                    break  # stop signal: finish this iteration now (only changes what happens after it)
+                    break
             current = copy(current_tweak)
-            # print("current fitness: ", current.fitness)
             current_parents = self.solution_parents(current)
             for used_node in new_solution_node_list:
                 if current_parents is not None:
@@ -1842,14 +1794,14 @@ class IteratedLocalSearch:
                 self.max_number_of_paths = 50
             else:
                 iteration_no_improvement_counter += 1
-            if iteration_no_improvement_counter % self.number_of_iterations_with_no_improvement == 0 and                     (PERTURB_AFTER_IMPROVEMENT or iteration_no_improvement_counter > 0):
+            if iteration_no_improvement_counter % self.number_of_iterations_with_no_improvement == 0 and \
+                    (PERTURB_AFTER_IMPROVEMENT or iteration_no_improvement_counter > 0):
                 current = self.perturb(best, iteration_counter, iteration_no_improvement_counter)
-                # insert_nodes_in_random_order = not insert_nodes_in_random_order
-                # insert_nodes_in_descending_order = not insert_nodes_in_descending_order
                 self.max_number_of_paths = self.max_number_of_paths_list[
                     random.randrange(0, len(self.max_number_of_paths_list))]
             iteration_counter += 1
-            if iteration_no_improvement_counter > self.terminate_without_improvement_iterations and                     not RUN_UNTIL_SIGNAL:
+            if iteration_no_improvement_counter > self.terminate_without_improvement_iterations and \
+                    not RUN_UNTIL_SIGNAL:
                 break
             if killer.exit_now:
                 output_format_solution = self.convert_to_pace_format(best)
@@ -1859,7 +1811,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def subtree_sizes(s):
-        # Number of vertices in the subtree of every vertex of s (cached on the solution)
         cache = getattr(s, 'sizes_cache', None)
         if cache is None or cache[0] is not s.representation:
             representation = s.representation
@@ -1873,8 +1824,6 @@ class IteratedLocalSearch:
         return cache[1]
 
     def get_rebuild_node(self, s):
-        # A random non-root vertex of a deepest path whose subtree has REBUILD_MIN_SIZE ..
-        # REBUILD_MAX_SIZE vertices (None if there is none)
         if self.solution_parents(s) is None:
             return None
         sizes = self.subtree_sizes(s)
@@ -1885,8 +1834,6 @@ class IteratedLocalSearch:
         return eligible[random.randrange(0, len(eligible))]
 
     def decompose(self, vertices):
-        # A treedepth decomposition of the subgraph induced by 'vertices' (SeparatorConstruction),
-        # as a dict vertex -> parent vertex (-1 for the roots of the forest)
         index = dict()
         for i, v in enumerate(vertices):
             index[v] = i
@@ -1907,9 +1854,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def insertion_forest(local_adjacency, rng):
-        # The original greedy insertion construction on a small graph (vertices 0 .. k-1, given
-        # by local_adjacency), in descending degree order with random order among equal degrees;
-        # returns a parent array (-1 for the root)
         k = len(local_adjacency)
         order = list(range(k))
         rng.shuffle(order)
@@ -1926,17 +1870,14 @@ class IteratedLocalSearch:
         return parent
 
     def use_critical(self, s):
-        # Whether this selection takes its nodes from a deepest path (needs the parent array)
         return CRITICAL_PROB > 0 and random.random() < CRITICAL_PROB and self.solution_parents(s) is not None
 
     @staticmethod
     def critical_leaf(s):
-        # A random vertex of the deepest level (always a leaf)
         deepest = solution_levels(s)[-1]
         return deepest[random.randrange(0, len(deepest))]
 
     def critical_path(self, s, leaf=None):
-        # The root-leaf path (root first) to a random deepest leaf: a path of maximum length
         parents = self.solution_parents(s)
         x = self.critical_leaf(s) if leaf is None else leaf
         path = [x]
@@ -1947,8 +1888,6 @@ class IteratedLocalSearch:
         return path
 
     def critical_internal_node(self, s):
-        # A random vertex strictly between the root and the leaf of a deepest path (None if the
-        # path has no such vertex)
         path = self.critical_path(s)
         if len(path) < 3:
             return None
@@ -1956,8 +1895,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def score(s):
-        # The objective: the depth, and with SECONDARY_OBJECTIVE the number of vertices at the
-        # deepest level as tie-breaker (from the cached levels, see solution_levels)
         if SECONDARY_OBJECTIVE:
             return s.fitness, len(solution_levels(s)[-1])
         return s.fitness
@@ -1969,11 +1906,11 @@ class IteratedLocalSearch:
     def perturb(self, s, iteration_counter, iteration_no_improvement_counter):
         current_solution = copy(s)
         additional_perturbations = int(log(
-            int(1 + iteration_no_improvement_counter / self.number_of_iterations_with_no_improvement),2))
+            int(1 + iteration_no_improvement_counter / self.number_of_iterations_with_no_improvement), 2))
         killer = getattr(self, 'killer', None)
         for i in range(self.minimal_perturb_intensity + additional_perturbations):
             if killer is not None and killer.exit_now:
-                break  # stop signal (only changes what happens after it)
+                break
             selected_nodes, node_type = self.select_nodes(current_solution, iteration_counter)
             new_solution = self.move_node(current_solution, selected_nodes, node_type)
             additional_deprecation = additional_perturbations / 100
@@ -1982,14 +1919,7 @@ class IteratedLocalSearch:
                 current_solution = copy(new_solution)
         return current_solution
 
-    def get_key(self, new_solution):
-        key = self.solution_node_sequence(new_solution.representation, new_solution.root)
-        return key
-
     def solution_node_sequence(self, representation, parent):
-        # Iterative version of the original recursion. In the original, for a node with
-        # several children the loop overwrites 'result' each time, so only the LAST child
-        # contributes; hence the result is the chain obtained by always following the last child.
         result = ''
         child_list = representation[parent]
         while len(child_list) > 0:
@@ -2005,7 +1935,6 @@ class IteratedLocalSearch:
                 return [node], 'rebuild'
         tabu_status = True
         while tabu_status:
-            # weighted choice among the move types with a positive weight
             node_type = None
             total = sum(node_type_selection_probability[t] for t in move_type_order)
             r = random.random() * total
@@ -2018,12 +1947,11 @@ class IteratedLocalSearch:
                 if r < 0:
                     break
             if node_type is None:
-                node_type = 'subtree'  # every weight is 0: fall back to one move type
+                node_type = 'subtree'
             if node_type == 'subtree':
+                start_leaf = self.critical_leaf(s) if self.use_critical(s) else None
                 selected_nodes = self.get_sub_tree_nodes(s.representation, s.fitness, s.root,
-                                                         self.solution_parents(s), self.critical_leaf(s)) \
-                    if self.use_critical(s) else self.get_sub_tree_nodes(s.representation, s.fitness, s.root,
-                                                         self.solution_parents(s))
+                                                         self.solution_parents(s), start_leaf)
                 node_type = 'subtree'
             elif node_type == 'internal':
                 critical = self.critical_internal_node(s) if self.use_critical(s) else None
@@ -2057,10 +1985,9 @@ class IteratedLocalSearch:
                     else self.get_partial_path_nodes(s)
                 node_type = 'partial_path'
             elif node_type == 'partial_path_bottom':
+                start_leaf = self.critical_leaf(s) if self.use_critical(s) else None
                 selected_nodes = self.get_partial_path_from_bottom_nodes(s.representation, s.fitness, s.root,
-                                                                         self.solution_parents(s), self.critical_leaf(s)) \
-                    if self.use_critical(s) else self.get_partial_path_from_bottom_nodes(s.representation, s.fitness, s.root,
-                                                                         self.solution_parents(s))
+                                                                         self.solution_parents(s), start_leaf)
                 node_type = 'partial_path_bottom'
             elif node_type == 'bottom':
                 selected_nodes = self.get_bottom_nodes(s)
@@ -2079,7 +2006,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def get_top_nodes(s):
-        # Same result as the original breadth-first loop: the nodes of the first top_depth levels
         result = list()
         top_depth = random.randrange(2, int(s.fitness * top_max_limit_probability) + 1)
         for level in solution_levels(s)[:top_depth]:
@@ -2098,7 +2024,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def get_level_nodes(s):
-        # Same result as the original breadth-first loop: the nodes at depth depth_level - 1
         depth_level = random.randrange(2, s.fitness + 1)
         levels = solution_levels(s)
         if depth_level - 1 < len(levels):
@@ -2131,8 +2056,6 @@ class IteratedLocalSearch:
         return result
 
     def get_partial_path_nodes(self, s, full_path=None):
-        # full_path: a root-leaf path to take the partial path from (default: the longest of a
-        # few random root-leaf walks, as in the original)
         if full_path is not None:
             all_path_nodes_list = full_path
         else:
@@ -2147,13 +2070,11 @@ class IteratedLocalSearch:
         partial_path_start_position = all_path_nodes - random.randrange(1, max(2, int(
             all_path_nodes * self.max_partial_path_length_percentage)))
         result = list()
-        # print("path length: ", (all_path_nodes - partial_path_start_position))
         for i in range(partial_path_start_position - 1, all_path_nodes):
             result.append(all_path_nodes_list[i])
         return result
 
     def get_bottom_nodes(self, s):
-        # top_nodes: same list (same order) as the original breadth-first loop produced
         top_nodes = list()
         bottom_depth = random.randrange(1, max(2, int(s.fitness * bottom_depth_max_limit_probability) + 1))
         for level in solution_levels(s)[:max(0, s.fitness - bottom_depth)]:
@@ -2177,17 +2098,7 @@ class IteratedLocalSearch:
             else:
                 node = 0
 
-    @staticmethod
-    def get_leaf_nodes(representation):
-        result = list()
-        for node in range(len(representation)):
-            child_list = representation[node]
-            if len(child_list) == 0:
-                result.append(node)
-        return result
-
     def get_leaf_nodes_with_non_related_parent(self, representation, root, parents=None):
-        # parents: parent array of 'representation' (see solution_parents), or None
         result = list()
         for node in range(len(representation)):
             child_list = representation[node]
@@ -2203,7 +2114,6 @@ class IteratedLocalSearch:
         return result
 
     def get_internal_node(self, representation, root, parents=None):
-        # parents: parent array of 'representation' (see solution_parents), or None
         random_start_index = random.randrange(0, len(representation))
         random_walk = random.randrange(0, int(random_walk_limit * len(representation)))
         rw_counter = 0
@@ -2230,8 +2140,6 @@ class IteratedLocalSearch:
         return result
 
     def get_sub_tree_nodes(self, representation, fitness, root, parents=None, start_leaf=None):
-        # parents: parent array of 'representation' (see solution_parents), or None
-        # start_leaf: the leaf to start from (default: the first leaf from a random index)
         random_start_index = random.randrange(0, len(representation))
         random_walk = random.randrange(1, max(2, int(sub_tree_size_probability * fitness)))
         node = random_start_index
@@ -2250,15 +2158,13 @@ class IteratedLocalSearch:
             else:
                 parent = self.find_non_root_parent_node(representation, current_leaf_node)
             if parent == root:
-                break  # root node is not included
+                break
             current_leaf_node = parent
         result = [current_leaf_node]
         result.extend(self.get_node_successors(representation, current_leaf_node))
         return result
 
     def get_partial_path_from_bottom_nodes(self, representation, fitness, root, parents=None, start_leaf=None):
-        # parents: parent array of 'representation' (see solution_parents), or None
-        # start_leaf: the leaf to start from (default: the first leaf from a random index)
         random_start_index = random.randrange(0, len(representation))
         random_walk = random.randrange(1, max(2, int(self.max_partial_path_length_percentage * fitness)))
         node = random_start_index
@@ -2279,7 +2185,7 @@ class IteratedLocalSearch:
             else:
                 parent = self.find_non_root_parent_node(representation, current_leaf_node)
             if parent == root:
-                break  # root node is not included
+                break
             if current_leaf_node not in self.adjacency_list[parent]:
                 break
             current_leaf_node = parent
@@ -2287,8 +2193,6 @@ class IteratedLocalSearch:
         return result
 
     def get_node_successors(self, representation, parent):
-        # Iterative pre-order traversal; returns the descendants of 'parent' (excluding
-        # 'parent') in exactly the same order as the original recursive version.
         result = list()
         stack = list(reversed(representation[parent]))
         while stack:
@@ -2298,9 +2202,9 @@ class IteratedLocalSearch:
         return result
 
     def move_node(self, s, nodes_to_move, node_type):
-        representation = self.copy_representation(s.representation,
-                                                   getattr(s, 'alias_free', None) is s.representation)
-        s_parents = self.solution_parents(s)  # parents in s (None: use find_non_root_parent_node)
+        alias_free = getattr(s, 'alias_free', None) is s.representation
+        representation = self.copy_representation(s.representation, alias_free)
+        s_parents = self.solution_parents(s)
         if node_type == 'root':
             node_to_move = nodes_to_move[0]
             current_root_child_list = s.representation[s.root]
@@ -2370,7 +2274,7 @@ class IteratedLocalSearch:
             new_root = s.root
             parent_to_link = nodes_to_move[0]
             representation[parent_to_link].remove(nodes_to_move[1])
-            for n in range(1, len(nodes_to_move) - 1):  # First node does not get removed - it serves as parent
+            for n in range(1, len(nodes_to_move) - 1):
                 current_parent = nodes_to_move[n]
                 current_child = nodes_to_move[n + 1]
                 child_list = list(representation[current_parent])
@@ -2382,7 +2286,7 @@ class IteratedLocalSearch:
                     representation[new_parent].extend(child_list)
                     representation[parent_to_link].append(new_parent)
                     parent_to_link = new_parent
-            nodes_to_move.pop(0)  # Remove first node
+            nodes_to_move.pop(0)
             nodes_to_move = self.get_ordered_node_list(nodes_to_move)
             placer = self.make_placer(representation, new_root, len(nodes_to_move))
             for node in nodes_to_move:
@@ -2430,7 +2334,7 @@ class IteratedLocalSearch:
                 placer.place(node)
         elif node_type == 'bottom':
             new_root = s.root
-            nodes_to_move_set = set(nodes_to_move)  # same membership test as the list, but fast
+            nodes_to_move_set = set(nodes_to_move)
             for node in nodes_to_move:
                 if s_parents is not None:
                     current_node_parent = s_parents[node]
@@ -2447,7 +2351,7 @@ class IteratedLocalSearch:
         elif node_type == 'leaf':
             node_to_move = nodes_to_move[0]
             new_root = s.root
-            if s_parents is not None:  # 'representation' is still an unchanged copy of s here
+            if s_parents is not None:
                 current_parent = s_parents[node_to_move]
             else:
                 current_parent = self.find_non_root_parent_node(representation, node_to_move)
@@ -2468,7 +2372,7 @@ class IteratedLocalSearch:
             if node_to_move in root_child_list:
                 parent = s.root
             else:
-                if s_parents is not None:  # 'representation' is still an unchanged copy of s here
+                if s_parents is not None:
                     parent = s_parents[node_to_move]
                 else:
                     parent = self.find_non_root_parent_node(representation, node_to_move)
@@ -2477,9 +2381,6 @@ class IteratedLocalSearch:
             representation[node_to_move] = list()
             self.make_placer(representation, new_root, 1).place(node_to_move)
         elif node_type == 'rebuild':
-            # Replace the subtree below 'top' by a new decomposition of its vertices. Its vertices
-            # only have edges among themselves and to the ancestors of 'top', so any decomposition
-            # of them hung below the parent of 'top' keeps the tree valid.
             new_root = s.root
             top = nodes_to_move[0]
             if s_parents is not None:
@@ -2494,10 +2395,10 @@ class IteratedLocalSearch:
             for v in vertices:
                 pv = forest[v]
                 representation[parent if pv == -1 else pv].append(v)
-        else:  # subtree
+        else:
             new_root = s.root
             parent_node = nodes_to_move[0]
-            if s_parents is not None:  # 'representation' is still an unchanged copy of s here
+            if s_parents is not None:
                 parent_of_parent = s_parents[parent_node]
             else:
                 parent_of_parent = self.find_non_root_parent_node(representation, parent_node)
@@ -2508,8 +2409,6 @@ class IteratedLocalSearch:
             placer = self.make_placer(representation, new_root, len(nodes_to_move))
             for node in nodes_to_move:
                 placer.place(node)
-        # fitness = self.get_fitness(representation, new_root), computed from the levels, which
-        # are kept for the selection functions (see solution_levels)
         levels = bfs_levels(representation, new_root)
         if REPAIR_AFTER_MOVE:
             repaired = self.repair(representation, new_root, levels)
@@ -2519,14 +2418,10 @@ class IteratedLocalSearch:
         fitness = len(levels)
         result = Solution(new_root, representation, fitness)
         result.levels_cache = (result.representation, levels)
-        result.alias_free = result.representation  # see copy_representation
+        result.alias_free = result.representation
         return result
 
     def repair(self, representation, root, levels):
-        # Re-hangs the tree so that below every vertex each connected component of the remaining
-        # vertices is its own branch, keeping the top-to-bottom order (the elimination tree of
-        # the order by depth; see SeparatorConstruction.normalize). Never deeper; the root stays
-        # the root. Returns the new representation, or None if not every vertex is in the tree.
         n = len(representation)
         if sum(map(len, levels)) != n:
             return None
@@ -2558,14 +2453,10 @@ class IteratedLocalSearch:
             if pv != -1:
                 new_representation[pv].append(v)
             elif v != root:
-                # top of a piece with no edge to the vertices above it (graph not connected): it
-                # goes below the root, as it was before
                 new_representation[root].append(v)
         return new_representation
 
     def make_placer(self, representation, root, number_of_nodes):
-        # Both placers give exactly the same result as place_node; LabeledPlacer costs more to set
-        # up but places each node faster in deep trees
         if number_of_nodes >= LABELED_MIN_NODES:
             return LabeledPlacer(self, representation, root)
         return FastPlacer(self, representation, root)
@@ -2582,29 +2473,7 @@ class IteratedLocalSearch:
         else:
             representation[node_to_link].append(node)
 
-    def get_simple_initial_solution(self):
-        representation = list()
-        for i in range(self.n_nodes):
-            lst = list()
-            representation.append(lst)
-        root = self.number_of_edges_list[0]
-        first_child = self.number_of_edges_list[1]
-        representation[root].append(first_child)
-        for node in range(1, self.n_nodes - 1):
-            parent = self.number_of_edges_list[node]
-            child = self.number_of_edges_list[node + 1]
-            representation[parent].append(child)
-        fitness = self.get_fitness(representation, root)
-        initial_solution = Solution(root, representation, fitness)
-        selected_nodes = self.get_top_nodes(initial_solution)
-        node_type = 'top'
-        result = self.move_node(initial_solution, selected_nodes, node_type)
-        return result
-
     def get_initial_solution(self):
-        # Builds every construction listed in initial_constructions and returns the one with the
-        # smallest depth. The result is cached: like the original (whose insertion order is
-        # fixed in __init__), later calls (the 'path' move) get the same tree again.
         cached = getattr(self, 'initial_solution_cache', None)
         if cached is None:
             candidates = list()
@@ -2621,12 +2490,14 @@ class IteratedLocalSearch:
             self.initial_solution_cache = cached
         root, representation, fitness = cached
         result = Solution(root, [list(child_list) for child_list in representation], fitness)
-        result.alias_free = result.representation  # see copy_representation
+        result.alias_free = result.representation
         return result
 
     def get_separator_initial_solution(self):
-        deadline = time.time() + FLOW_TIME_SHARE * time_limit_seconds
-        parent = SeparatorConstruction(self.adjacency_list, self.n_nodes, deadline).build()
+        start = time.time()
+        deadline = start + FLOW_TIME_SHARE * time_limit_seconds
+        parent = SeparatorConstruction(self.adjacency_list, self.n_nodes, deadline, None,
+                                       start + SEP_LOOKAHEAD_TIME_SHARE * time_limit_seconds).build()
         representation = [list() for i in range(self.n_nodes)]
         roots = list()
         for v in range(self.n_nodes):
@@ -2634,8 +2505,6 @@ class IteratedLocalSearch:
                 roots.append(v)
             else:
                 representation[parent[v]].append(v)
-        # The decomposition is a forest (one tree per connected component). The solver needs one
-        # root: the other trees go below the root of the deepest tree (no edges join components).
         heights = [(self.calculate_fitness(representation, r), r) for r in roots]
         root = max(heights)[1]
         for h, r in heights:
@@ -2647,10 +2516,6 @@ class IteratedLocalSearch:
         return result
 
     def get_insertion_initial_solution(self):
-        # Builds exactly the same tree as the original version, which inserted every node with
-        # place_node(representation, root, root, node) and therefore traversed the WHOLE tree
-        # for every inserted node (O(n^2) in total). LabeledPlacer gives the same insertions
-        # while only looking at the positions of the node's neighbours in the tree.
         representation = list()
         for i in range(self.n_nodes):
             lst = list()
@@ -2663,16 +2528,10 @@ class IteratedLocalSearch:
             placer.place(self.number_of_edges_list[n])
         fitness = self.get_fitness(representation, root)
         result = Solution(root, representation, fitness)
-        result.alias_free = result.representation  # see copy_representation
+        result.alias_free = result.representation
         return result
 
     def find_node_to_link(self, representation, parent, current_node_to_link, node, is_internal_node):
-        # Iterative version of the original recursive depth-first search. Each stack frame
-        # simulates one recursive call: [tree node, index of next child to visit,
-        # num_paths, previous_node_to_link]. 'node_to_link' and 'is_internal_node' are the
-        # values that the recursion passed down and returned back up, so they are kept as
-        # shared state. (A node with a single child behaves like the general case: with one
-        # child, num_paths can never reach 2.)
         node_to_link = current_node_to_link
         stack = [[parent, 0, 0, None]]
         while stack:
@@ -2680,34 +2539,24 @@ class IteratedLocalSearch:
             current_parent, child_index, num_paths, previous_node_to_link = frame
             child_list = representation[current_parent]
             if child_index > 0:
-                # A recursive call for child_list[child_index - 1] has just returned
                 if previous_node_to_link != node_to_link:
                     num_paths += 1
                     frame[2] = num_paths
                     if num_paths == 2:
                         node_to_link = current_parent
                         is_internal_node = True
-                        stack.pop()  # 'break' out of the loop and return to the caller
+                        stack.pop()
                         continue
             if child_index < len(child_list):
                 child = child_list[child_index]
                 frame[1] = child_index + 1
-                frame[3] = node_to_link  # previous_node_to_link
+                frame[3] = node_to_link
                 if node in self.adjacency_list[child]:
                     node_to_link = child
-                stack.append([child, 0, 0, None])  # simulate the recursive call on 'child'
+                stack.append([child, 0, 0, None])
             else:
-                stack.pop()  # all children visited: return to the caller
+                stack.pop()
         return node_to_link, is_internal_node
-
-    def get_fitness(self, representation, root):
-        result = 1 + self.calculate_fitness(representation, root)
-        return result
-
-    def calculate_fitness(self, representation, parent):
-        # The height (in edges) of the subtree rooted at 'parent', i.e. the largest distance
-        # from 'parent' to any of its descendants (0 for a leaf) = number of levels - 1
-        return len(bfs_levels(representation, parent)) - 1
 
     @staticmethod
     def find_non_root_parent_node(representation, node):
@@ -2719,9 +2568,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def get_parent_array(representation):
-        # result[x] == find_non_root_parent_node(representation, x) for every node x, computed in
-        # one pass. Returns None if some node is in two child lists (then the callers fall back
-        # to find_non_root_parent_node, which returns the first such list).
         result = [-1] * len(representation)
         for c in range(len(representation)):
             for x in representation[c]:
@@ -2731,9 +2577,6 @@ class IteratedLocalSearch:
         return result
 
     def solution_parents(self, s):
-        # Parent array of solution s (or None, see get_parent_array). A solution's representation
-        # is never modified after it is created (move_node works on a copy), so it is computed
-        # once per representation and cached on the solution object.
         cache = getattr(s, 'parent_cache', None)
         if cache is None or cache[0] is not s.representation:
             cache = (s.representation, self.get_parent_array(s.representation))
@@ -2742,11 +2585,6 @@ class IteratedLocalSearch:
 
     @staticmethod
     def copy_representation(representation, alias_free=False):
-        # Same result as deepcopy(representation) (a list of lists of ints), but much faster.
-        # deepcopy would keep two entries that are the same list object shared. That never
-        # happens in this solver: get_initial_solution and move_node only ever store new lists,
-        # so their solutions are marked alias_free and the check is skipped; otherwise it is
-        # checked, and deepcopy is used if two entries are shared.
         if alias_free or len(set(map(id, representation))) == len(representation):
             return list(map(list, representation))
         return deepcopy(representation)
@@ -2809,16 +2647,11 @@ class IteratedLocalSearch:
         return result
 
     def calculate_fitness(self, representation, parent):
-        # The height (in edges) of the subtree rooted at 'parent', i.e. the largest distance
-        # from 'parent' to any of its descendants (0 for a leaf) = number of levels - 1
         return len(bfs_levels(representation, parent)) - 1
 
     def get_adjacency_list(self, file_name):
         adjacency_list = {}
-        # edge_graph = nx.Graph()
         file = open('instances/' + file_name, 'r')
-        # PACE .gr files may contain comment lines starting with 'c' (e.g. the private
-        # instances); they are skipped. Files without comments are read exactly as before.
         first_line = file.readline()
         while first_line.startswith('c'):
             first_line = file.readline()
@@ -2834,9 +2667,8 @@ class IteratedLocalSearch:
             if row.startswith('c'):
                 continue
             element = row.split(' ')
-            node1 = int(element[0]) - 1  # convert node1 to a zero based index
-            node2 = int(element[1]) - 1  # convert node2 to a zero based index
-            # edge_graph.add_edge(node1, node2)
+            node1 = int(element[0]) - 1
+            node2 = int(element[1]) - 1
             if node1 in adjacency_list:
                 adjacency_list[node1].append(node2)
             if node2 in adjacency_list:
@@ -2849,12 +2681,12 @@ class IteratedLocalSearch:
 
     def convert_to_pace_format(self, s):
         result = [-1] * len(s.representation)
-        result[s.root] = 0  # revert to one based index
+        result[s.root] = 0
         for i in range(len(s.representation)):
             node_list = s.representation[i]
             if len(node_list) > 0:
                 for node in node_list:
-                    result[node] = i + 1  # revert to one based index
+                    result[node] = i + 1
         return result
 
     def save_solution(self, _output_file, formatted_solution, fitness):
@@ -2866,22 +2698,10 @@ class IteratedLocalSearch:
                 file.write(str(i) + "\n")
             file.close()
         except OSError as e:
-            print(
-                "Make sure that you have created a folder named 'solutions' in the same folder where you have saved the solver ")
+            print("Make sure that you have created a folder named 'solutions' "
+                  "in the same folder where you have saved the solver ")
             print("Error message: " + e.strerror)
             exit()
-
-    @staticmethod
-    def count_duplicates_test(representation):
-        duplicate_list = list()
-        for c in range(len(representation)):
-            child_list = representation[c]
-            for node in child_list:
-                if node in duplicate_list:
-                    return True
-                else:
-                    duplicate_list.append(node)
-        return False
 
 
 if __name__ == '__main__':
