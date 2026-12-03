@@ -85,6 +85,18 @@ REPAIR_AFTER_MOVE = False
 #     steps per subtree; 0 = never
 EXACT_MAX_SIZE = 20
 EXACT_BUDGET = 3000
+#   DELTA_SEARCH: run the search on one persistent TreeState (moves change it in place, with undo;
+#     the depth is updated incrementally) instead of copying and re-evaluating the whole tree for
+#     every move. Moves available in this mode: DELTA_MOVES (with their weights) and 'rebuild'.
+#   DELTA_CHECK: after every committed move, recompute everything and validate the tree against
+#     the graph (slow, for testing only)
+DELTA_SEARCH = True
+DELTA_MOVES = ('subtree', 'internal', 'leaf', 'root', 'top', 'path', 'leafs')
+DELTA_CHECK = False
+#   DELTA_BULK_NODES: a 'subtree', 'top', 'path' or 'leafs' move with more vertices than this re-places most of the tree, so it
+#     is made the classic way (copy + move_node with LabeledPlacer) and the TreeState is rebuilt from
+#     the result: incremental height updates do not pay off for such moves
+DELTA_BULK_NODES = 500
 RUN_UNTIL_SIGNAL = False
 
 # Instance selection
@@ -149,6 +161,217 @@ def solution_levels(s):
         cache = (s.representation, bfs_levels(s.representation, s.root))
         s.levels_cache = cache
     return cache[1]
+
+
+class TreeState:
+    # A rooted tree that is changed in place, keeping for every vertex v
+    #   height[v]: number of levels in the subtree of v (a leaf has height 1)
+    #   count[v]:  number of leaves of that subtree at its maximum depth
+    # so that the depth of the tree is height[root] and the number of vertices on its deepest level
+    # is count[root], without recomputing anything from scratch (delta evaluation).
+    # Every change is made of two primitives, cut(v) (detach v with its subtree from its parent)
+    # and link(v, p) (attach the detached v as the last child of p); after each, heights are
+    # recomputed upwards from the changed vertex and the update stops where nothing changes.
+    # Each primitive is recorded in an undo log, so rollback(checkpoint) restores the tree
+    # exactly (including the order of the children lists).
+    def __init__(self, representation, root):
+        n = len(representation)
+        self.children = [list(child_list) for child_list in representation]
+        self.parent = [-1] * n
+        for v in range(n):
+            for c in self.children[v]:
+                self.parent[c] = v
+        self.root = root
+        self.height = [1] * n
+        self.count = [1] * n
+        self.log = list()
+        for level in reversed(bfs_levels(self.children, root)):
+            for v in level:
+                self.recompute(v)
+
+    # ---- heights
+    def recompute(self, v):
+        # Recompute height[v] and count[v] from the children of v. Returns True if they changed.
+        height, count = self.height, self.count
+        best = 0
+        total = 0
+        for c in self.children[v]:
+            h = height[c]
+            if h > best:
+                best = h
+                total = count[c]
+            elif h == best:
+                total += count[c]
+        if best == 0:
+            new_height, new_count = 1, 1
+        else:
+            new_height, new_count = best + 1, total
+        if new_height == height[v] and new_count == count[v]:
+            return False
+        height[v] = new_height
+        count[v] = new_count
+        return True
+
+    def update_upwards(self, v):
+        parent = self.parent
+        while v != -1 and self.recompute(v):
+            v = parent[v]
+
+    def depth(self):
+        return self.height[self.root]
+
+    def deepest_count(self):
+        return self.count[self.root]
+
+    def score(self):
+        return self.height[self.root], self.count[self.root]
+
+    # ---- primitives (recorded in the undo log)
+    def cut(self, v):
+        p = self.parent[v]
+        siblings = self.children[p]
+        index = siblings.index(v)
+        del siblings[index]
+        self.parent[v] = -1
+        self.log.append(('cut', v, p, index))
+        self.update_upwards(p)
+
+    def link(self, v, p, index=None):
+        siblings = self.children[p]
+        if index is None:
+            index = len(siblings)
+        siblings.insert(index, v)
+        self.parent[v] = p
+        self.log.append(('link', v, p, index))
+        self.update_upwards(p)
+
+    def set_root(self, v):
+        self.log.append(('root', self.root))
+        self.root = v
+
+    def move_children(self, source, target):
+        # all children of 'source' become children of 'target' (appended, in order), in one step
+        moved = self.children[source]
+        if not moved:
+            return
+        start = len(self.children[target])
+        self.children[target].extend(moved)
+        self.children[source] = list()
+        parent = self.parent
+        for c in moved:
+            parent[c] = target
+        self.log.append(('move', source, target, start, len(moved)))
+        self.update_upwards(source)
+        self.update_upwards(target)
+
+    def clear_children(self, v):
+        # detach all children of v (each keeps its own subtree), in one step
+        removed = self.children[v]
+        if not removed:
+            return
+        self.children[v] = list()
+        parent = self.parent
+        for c in removed:
+            parent[c] = -1
+        self.log.append(('clear', v, removed))
+        self.update_upwards(v)
+
+    # ---- undo
+    def checkpoint(self):
+        return len(self.log)
+
+    def rollback(self, checkpoint):
+        log = self.log
+        while len(log) > checkpoint:
+            entry = log.pop()
+            if entry[0] == 'cut':
+                kind, v, p, index = entry
+                self.children[p].insert(index, v)
+                self.parent[v] = p
+                self.update_upwards(p)
+            elif entry[0] == 'link':
+                kind, v, p, index = entry
+                del self.children[p][index]
+                self.parent[v] = -1
+                self.update_upwards(p)
+            elif entry[0] == 'move':
+                kind, source, target, start, count = entry
+                moved = self.children[target][start:start + count]
+                del self.children[target][start:start + count]
+                self.children[source] = moved
+                for c in moved:
+                    self.parent[c] = source
+                self.update_upwards(target)
+                self.update_upwards(source)
+            elif entry[0] == 'clear':
+                kind, v, removed = entry
+                self.children[v] = removed
+                for c in removed:
+                    self.parent[c] = v
+                self.update_upwards(v)
+            else:
+                self.root = entry[1]
+
+    def commit(self):
+        # forget the undo information (the current tree is kept)
+        del self.log[:]
+
+    # ---- operations used by the moves
+    def splice_out(self, v):
+        # v leaves the tree; its children go to v's parent (in their order, at the end)
+        p = self.parent[v]
+        self.move_children(v, p)
+        self.cut(v)
+
+    def insert_above_children(self, v, p):
+        # the detached leaf v becomes the only child of p and takes over all children of p
+        self.move_children(p, v)
+        self.link(v, p)
+
+    def deepest_path(self, rng=random):
+        # a root-leaf path of maximum length: from the root, step into a random child of
+        # maximum height
+        height = self.height
+        v = self.root
+        path = [v]
+        while self.children[v]:
+            target = height[v] - 1
+            candidates = [c for c in self.children[v] if height[c] == target]
+            v = candidates[rng.randrange(len(candidates))]
+            path.append(v)
+        return path
+
+    def snapshot(self):
+        # the current tree as a representation (list of child lists) and its root
+        return [list(child_list) for child_list in self.children], self.root
+
+    def check(self):
+        # Recompute everything from scratch and compare (for testing). Returns a list of problems.
+        problems = list()
+        n = len(self.children)
+        for v in range(n):
+            for c in self.children[v]:
+                if self.parent[c] != v:
+                    problems.append('parent of %d is %d, expected %d' % (c, self.parent[c], v))
+        height = [1] * n
+        count = [1] * n
+        for level in reversed(bfs_levels(self.children, self.root)):
+            for v in level:
+                best = 0
+                total = 0
+                for c in self.children[v]:
+                    if height[c] > best:
+                        best, total = height[c], count[c]
+                    elif height[c] == best:
+                        total += count[c]
+                if best:
+                    height[v], count[v] = best + 1, total
+        for level in bfs_levels(self.children, self.root):
+            for v in level:
+                if (height[v], count[v]) != (self.height[v], self.count[v]):
+                    problems.append('vertex %d: stored %s, recomputed %s' % (
+                        v, (self.height[v], self.count[v]), (height[v], count[v])))
+        return problems
 
 
 class FastPlacer:
@@ -1083,6 +1306,472 @@ class SeparatorConstruction:
         return parent
 
 
+class DeltaSearch:
+    # The iterated local search of IteratedLocalSearch.ils_algorithm, run on one persistent
+    # TreeState. A move changes the tree in place; it is kept (commit) if the score (depth,
+    # vertices on the deepest level) does not get worse, otherwise undone (rollback). The whole
+    # tree is only copied when a new best solution is found and when the perturbation restarts
+    # from the best solution.
+    def __init__(self, ils, solution):
+        self.ils = ils
+        self.adj = ils.adjacency_list
+        n = ils.n_nodes
+        self.n = n
+        self.t = TreeState(solution.representation, solution.root)
+        self.floating = [False] * n   # vertices taken out of the tree and waiting to be placed
+        self.mark_a = [0] * n
+        self.mark_b = [0] * n
+        self.s_count = [0] * n
+        self.s_child = [0] * n
+        self.stamp = 0
+        self.moves = [m for m in DELTA_MOVES if node_type_selection_probability.get(m, 0) > 0]
+        self.move_counts = dict()
+
+    # ---- placement (same rule as place_node / FastPlacer, on the persistent tree)
+    def lowest_common_ancestor(self, a, b):
+        if a == b:
+            return a
+        parent = self.t.parent
+        mark_a, mark_b = self.mark_a, self.mark_b
+        self.stamp += 1
+        stamp = self.stamp
+        while True:
+            if a != -1:
+                if mark_b[a] == stamp:
+                    return a
+                mark_a[a] = stamp
+                a = parent[a]
+            if b != -1:
+                if mark_a[b] == stamp:
+                    return b
+                mark_b[b] = stamp
+                b = parent[b]
+
+    def link_point(self, v):
+        # where v goes: (node_to_link, is_internal_node), see FastPlacer.place
+        root = self.t.root
+        floating = self.floating
+        neighbours = [u for u in self.adj[v] if not floating[u] and u != root and u != v]
+        if len(neighbours) > LCA_MAX_DEGREE:
+            parent = self.t.parent
+            mark, s_count, s_child = self.mark_a, self.s_count, self.s_child
+            self.stamp += 1
+            stamp = self.stamp
+            for u in neighbours:
+                if mark[u] == stamp:
+                    continue
+                mark[u] = stamp
+                s_count[u] = 0
+                x = u
+                while True:
+                    p = parent[x]
+                    if p == -1:
+                        break
+                    if mark[p] == stamp:
+                        s_count[p] += 1
+                        if s_count[p] == 1:
+                            s_child[p] = x
+                        break
+                    mark[p] = stamp
+                    s_count[p] = 1
+                    s_child[p] = x
+                    x = p
+            if mark[root] != stamp:
+                return root, False
+            x = root
+            while s_count[x] == 1:
+                x = s_child[x]
+            return x, s_count[x] >= 2
+        node_to_link = -1
+        internal = False
+        for u in neighbours:
+            if node_to_link == -1:
+                node_to_link = u
+                continue
+            l = self.lowest_common_ancestor(u, node_to_link)
+            if internal:
+                if l != node_to_link and l != u:
+                    node_to_link = l
+            elif l == node_to_link:
+                node_to_link = u
+            elif l != u:
+                node_to_link = l
+                internal = True
+        if node_to_link == -1:
+            return root, False
+        return node_to_link, internal
+
+    def place(self, v):
+        x, internal = self.link_point(v)
+        if internal:
+            self.t.insert_above_children(v, x)
+        else:
+            self.t.link(v, x)
+        self.floating[v] = False
+
+    def isolate(self, vertices):
+        # take the (already detached) vertices fully apart: no edges among them any more
+        t = self.t
+        for v in vertices:
+            t.clear_children(v)
+        for v in vertices:
+            self.floating[v] = True
+
+    def subtree_vertices(self, top, limit=None):
+        children = self.t.children
+        result = [top]
+        i = 0
+        while i < len(result):
+            result.extend(children[result[i]])
+            i += 1
+            if limit is not None and len(result) > limit:
+                return None
+        return result
+
+    # ---- moves
+    def apply(self, nodes, kind):
+        t = self.t
+        if kind == 'leaf':
+            v = nodes[0]
+            t.cut(v)
+            self.floating[v] = True
+            self.place(v)
+        elif kind == 'internal':
+            v = nodes[0]
+            t.splice_out(v)
+            self.floating[v] = True
+            self.place(v)
+        elif kind == 'root':
+            r = t.root
+            kids = list(t.children[r])
+            new_root = kids[0] if len(kids) == 1 else kids[random.randrange(0, len(kids))]
+            for k in kids:
+                t.cut(k)
+            t.set_root(new_root)
+            for k in kids:
+                if k != new_root:
+                    t.link(k, new_root)
+            self.floating[r] = True
+            self.place(r)
+        elif kind == 'subtree':
+            t.cut(nodes[0])
+            self.isolate(nodes)
+            for v in self.ils.get_ordered_node_list(list(nodes)):
+                self.place(v)
+        elif kind == 'top':
+            # nodes: the vertices of the first k levels (breadth-first order). The vertices of
+            # level k become the new top: one of them is the new root, the others its children;
+            # then the top vertices are placed again (same as move_node 'top')
+            top_set = set(nodes)
+            pretenders = list()
+            for v in reversed(nodes):
+                kids = t.children[v]
+                if any(c in top_set for c in kids):
+                    break
+                pretenders.extend(kids)
+            for v in nodes:
+                t.clear_children(v)
+            new_root = pretenders[0] if len(pretenders) == 1 else pretenders[random.randrange(0, len(pretenders))]
+            t.set_root(new_root)
+            for x in pretenders:
+                if x != new_root:
+                    t.link(x, new_root)
+            for v in nodes:
+                self.floating[v] = True
+            for v in self.ils.get_ordered_node_list(list(nodes)):
+                self.place(v)
+        elif kind == 'path':
+            # nodes: a root-leaf path. At every path vertex the side branches are joined into one
+            # (a random side child takes the others as children); these joined branches form a
+            # chain that becomes the new tree, then the path vertices are placed again
+            # (same as move_node 'path')
+            new_root = -1
+            parent_to_link = -1
+            for i in range(len(nodes) - 1):
+                current, nxt = nodes[i], nodes[i + 1]
+                side = [c for c in t.children[current] if c != nxt]
+                t.clear_children(current)
+                if side:
+                    new_parent = side[random.randrange(0, len(side))]
+                    for c in side:
+                        if c != new_parent:
+                            t.link(c, new_parent)
+                    if new_root == -1:
+                        new_root = new_parent
+                    else:
+                        t.link(new_parent, parent_to_link)
+                    parent_to_link = new_parent
+            t.set_root(new_root)
+            for v in nodes:
+                self.floating[v] = True
+            for v in self.ils.get_ordered_node_list(list(nodes)):
+                self.place(v)
+        elif kind == 'leafs':
+            # nodes: leaves that are not adjacent to their parent; each one is taken out and placed
+            # again, one after the other (same as move_node 'leafs'). A vertex that got children
+            # from an earlier placement is spliced out instead (its children stay)
+            for v in self.ils.get_ordered_node_list(list(nodes)):
+                if v == t.root:
+                    continue
+                if t.children[v]:
+                    t.splice_out(v)
+                else:
+                    t.cut(v)
+                self.floating[v] = True
+                self.place(v)
+        elif kind == 'rebuild':
+            top = nodes[0]
+            p = t.parent[top]
+            vertices = self.subtree_vertices(top)
+            forest = self.ils.decompose(vertices)
+            t.cut(top)
+            for v in vertices:
+                t.clear_children(v)
+            # link the new forest bottom-up while it is detached, then hang its roots below p
+            kids = dict()
+            roots = list()
+            for v in vertices:
+                pv = forest[v]
+                if pv == -1:
+                    roots.append(v)
+                else:
+                    kids.setdefault(pv, list()).append(v)
+            order = list(roots)
+            i = 0
+            while i < len(order):
+                order.extend(kids.get(order[i], ()))
+                i += 1
+            for v in reversed(order):
+                if forest[v] != -1:
+                    t.link(v, forest[v])
+            for r in roots:
+                t.link(r, p)
+
+    def try_move(self, nodes, kind, accept):
+        # Make the move; keep it if accept(score before, score after), otherwise undo it.
+        # Returns True if it was kept.
+        t = self.t
+        before = t.score()
+        if kind in ('subtree', 'top', 'path', 'leafs') and len(nodes) > DELTA_BULK_NODES:
+            s = self.snapshot_solution()
+            new = self.ils.move_node(s, list(nodes), kind)
+            replacement = TreeState(new.representation, new.root)
+            if accept(before, replacement.score()):
+                self.t = replacement
+                return True
+            return False
+        cp = t.checkpoint()
+        self.apply(nodes, kind)
+        if accept(before, t.score()):
+            t.commit()
+            return True
+        t.rollback(cp)
+        return False
+
+    # ---- selection helpers for the multi-vertex moves
+    def top_nodes(self):
+        # the vertices of the first k levels, k random in [2, depth * top_max_limit_probability]
+        # (as get_top_nodes); None if that range is empty or the top would be the whole tree
+        upper = int(self.t.depth() * top_max_limit_probability)
+        if upper < 2:
+            return None
+        k = random.randrange(2, upper + 1)
+        children = self.t.children
+        level = [self.t.root]
+        result = list()
+        for d in range(k):
+            result.extend(level)
+            nxt = list()
+            for v in level:
+                nxt.extend(children[v])
+            level = nxt
+            if not level:
+                return None
+        return result
+
+    def random_path(self):
+        children = self.t.children
+        v = self.t.root
+        path = [v]
+        while children[v]:
+            kids = children[v]
+            v = kids[random.randrange(0, len(kids))]
+            path.append(v)
+        return path
+
+    def longer_path(self):
+        # the longest of several random root-leaf walks (as get_longer_path_nodes)
+        result = self.random_path()
+        for i in range(random.randrange(1, self.ils.max_number_of_paths)):
+            p = self.random_path()
+            if len(p) > len(result):
+                result = p
+        return result
+
+    def unrelated_leaves(self):
+        # leaves not adjacent to their parent (as get_leaf_nodes_with_non_related_parent)
+        t = self.t
+        children, parent, adj = t.children, t.parent, self.adj
+        result = list()
+        for v in range(self.n):
+            if not children[v] and parent[v] != -1 and parent[v] not in adj[v]:
+                result.append(v)
+        return result
+
+    # ---- selection
+    def select(self, iteration_counter):
+        t = self.t
+        ils = self.ils
+        path = None
+        if REBUILD_PROB > 0 and random.random() < REBUILD_PROB:
+            path = t.deepest_path()
+            candidates = path[1:]
+            for k in range(min(10, len(candidates))):
+                v = candidates[random.randrange(0, len(candidates))]
+                vs = self.subtree_vertices(v, REBUILD_MAX_SIZE)
+                if vs is not None and len(vs) >= REBUILD_MIN_SIZE:
+                    return [v], 'rebuild'
+        if not self.moves:
+            return None, None
+        for attempt in range(20):
+            total = sum(node_type_selection_probability[m] for m in self.moves)
+            r = random.random() * total
+            kind = self.moves[-1]
+            for m in self.moves:
+                r -= node_type_selection_probability[m]
+                if r < 0:
+                    kind = m
+                    break
+            critical = CRITICAL_PROB > 0 and random.random() < CRITICAL_PROB
+            if critical and path is None:
+                path = t.deepest_path()
+            if kind == 'leaf':
+                nodes = [path[-1]] if critical else [ils.get_leaf_node(t.children)]
+            elif kind == 'internal':
+                if critical and len(path) >= 3:
+                    nodes = [path[random.randrange(1, len(path) - 1)]]
+                else:
+                    nodes = [ils.get_internal_node(t.children, t.root, t.parent)]
+            elif kind == 'root':
+                if not t.children[t.root]:
+                    continue
+                nodes = [t.root]
+            elif kind == 'top':
+                nodes = self.top_nodes()
+                if nodes is None:
+                    continue
+            elif kind == 'path':
+                nodes = path if critical else self.longer_path()
+                if len(nodes) < 2 or len(nodes) >= self.n:
+                    continue
+            elif kind == 'leafs':
+                nodes = self.unrelated_leaves()
+                if not nodes:
+                    continue
+            else:  # subtree
+                top = ils.get_sub_tree_nodes(t.children, t.depth(), t.root, t.parent,
+                                             path[-1] if critical else None)[0]
+                if top == t.root:
+                    continue
+                nodes = self.subtree_vertices(top)
+            if nodes[0] is None or (kind not in ('root', 'top', 'path') and nodes[0] == t.root):
+                continue
+            if kind != 'root' and TABU_FIX:
+                blocked = False
+                for v in nodes:
+                    if ils.is_tabu(str(v) + '-' + str(t.parent[v]), iteration_counter):
+                        blocked = True
+                        break
+                if blocked:
+                    continue
+            return nodes, kind
+        return None, None
+
+    # ---- search
+    def snapshot_solution(self):
+        representation, root = self.t.snapshot()
+        s = Solution(root, representation, self.t.depth())
+        s.alias_free = s.representation
+        return s
+
+    def check(self):
+        problems = self.t.check()
+        if problems:
+            raise AssertionError('TreeState: ' + problems[0])
+        t = self.t
+        depth = dict()
+        for d, level in enumerate(bfs_levels(t.children, t.root)):
+            for v in level:
+                depth[v] = d
+        if len(depth) != self.n:
+            raise AssertionError('not every vertex is in the tree')
+        for v in range(self.n):
+            for w in self.adj[v]:
+                if w == v:
+                    continue
+                a, b = (v, w) if depth[v] < depth[w] else (w, v)
+                x = b
+                while x != -1 and depth[x] > depth[a]:
+                    x = t.parent[x]
+                if x != a:
+                    raise AssertionError('edge %d-%d joins two branches' % (v, w))
+
+    def perturb(self, iteration_counter, iteration_no_improvement_counter):
+        ils = self.ils
+        self.t = TreeState(ils.best_so_far.representation, ils.best_so_far.root)
+        additional = int(log(int(1 + iteration_no_improvement_counter / ils.number_of_iterations_with_no_improvement), 2))
+        deprecation = ils.perturbed_solution_deprecation_percentage - additional / 100
+        for i in range(ils.minimal_perturb_intensity + additional):
+            if ils.killer.exit_now:
+                break
+            nodes, kind = self.select(iteration_counter)
+            if nodes is None:
+                continue
+            self.try_move(nodes, kind, lambda before, after: after[0] * deprecation < before[0])
+
+    def run(self):
+        ils = self.ils
+        killer = ils.killer
+        best_score = self.t.score()
+        iteration_counter = 1
+        iteration_no_improvement_counter = 1
+        while iteration_counter <= ils.number_of_iterations or RUN_UNTIL_SIGNAL:
+            used_nodes = list()
+            for tweak in range(ils.number_of_tweaks):
+                nodes, kind = self.select(iteration_counter)
+                if nodes is not None:
+                    self.move_counts[kind] = self.move_counts.get(kind, 0) + 1
+                    if self.try_move(nodes, kind, lambda before, after: after <= before):
+                        used_nodes = nodes
+                        if DELTA_CHECK:
+                            self.check()
+                if killer.exit_now:
+                    break
+            t = self.t
+            for v in used_nodes:
+                ils.tabu_list[str(v) + '-' + str(t.parent[v])] = iteration_counter
+            score = t.score()
+            if (score if SECONDARY_OBJECTIVE else score[0]) < (best_score if SECONDARY_OBJECTIVE else best_score[0]):
+                best_score = score
+                ils.best_so_far = self.snapshot_solution()
+                iteration_no_improvement_counter = 0
+                ils.max_number_of_paths = 50
+            else:
+                iteration_no_improvement_counter += 1
+            if iteration_no_improvement_counter % ils.number_of_iterations_with_no_improvement == 0 and \
+                    (PERTURB_AFTER_IMPROVEMENT or iteration_no_improvement_counter > 0):
+                self.perturb(iteration_counter, iteration_no_improvement_counter)
+            iteration_counter += 1
+            if iteration_no_improvement_counter > ils.terminate_without_improvement_iterations and \
+                    not RUN_UNTIL_SIGNAL:
+                break
+            if killer.exit_now:
+                best = ils.best_so_far
+                ils.save_solution(instance_name, ils.convert_to_pace_format(best), best.fitness)
+                break
+        return ils.best_so_far
+
+
 class IteratedLocalSearch:
     def __init__(self, file_name):
         self.n_list = list()
@@ -1117,6 +1806,8 @@ class IteratedLocalSearch:
         best = copy(current)
         self.best_so_far = best
         killer.on_exit = self.save_best_so_far
+        if DELTA_SEARCH:
+            return DeltaSearch(self, current).run()
         iteration_counter = 1
         iteration_no_improvement_counter = 1
         while iteration_counter <= self.number_of_iterations or RUN_UNTIL_SIGNAL:
