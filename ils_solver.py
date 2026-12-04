@@ -13,7 +13,8 @@ Settings
                           (SEP_LOOKAHEAD_*); BALANCE_* limits the largest piece in big components
     Placement             common-ancestor placement (LCA_MAX_DEGREE) and labelled placer size
     Moves                 move weights, selection parameters, share of moves on a deepest path
-    Rebuild move          probability, subtree size range, randomisation, exact solver budget
+    Rebuild move          probability, subtree size range, randomisation, exact solver budget;
+                          window rebuild of the top levels of subtrees too large to rebuild
     Search                objective, tabu list, perturbation, optional repair after each move
     Delta evaluation      in-place search, its moves, size limit for incremental moves, checks
 """
@@ -70,6 +71,9 @@ REBUILD_NOISE = 0.1
 REBUILD_BEST_OF_TWO = True
 EXACT_MAX_SIZE = 20
 EXACT_BUDGET = 3000
+WINDOW_PROB = 0.02
+WINDOW_MAX_SIZE = 5000
+WINDOW_MAX_FILL = 200000
 
 SECONDARY_OBJECTIVE = True
 TABU_FIX = True
@@ -1479,6 +1483,8 @@ class DeltaSearch:
                     t.cut(v)
                 self.floating[v] = True
                 self.place(v)
+        elif kind == 'window':
+            return self.apply_window(nodes[0])
         elif kind == 'rebuild':
             top = nodes[0]
             p = t.parent[top]
@@ -1506,6 +1512,119 @@ class DeltaSearch:
             for r in roots:
                 t.link(r, p)
 
+    def apply_window(self, v):
+        t = self.t
+        adj, children, parent = self.adj, t.children, t.parent
+        region = list()
+        level = [v]
+        while level and len(region) + len(level) <= WINDOW_MAX_SIZE:
+            region.extend(level)
+            level = [c for x in level for c in children[x]]
+        if not level or len(region) < 2:
+            return False
+        self.stamp += 1
+        in_region = self.stamp
+        mark = self.mark_a
+        index = dict()
+        for i, x in enumerate(region):
+            mark[x] = in_region
+            index[x] = i
+        groups = dict()
+        for c in level:
+            touched = set()
+            stack = [c]
+            while stack:
+                x = stack.pop()
+                for y in adj[x]:
+                    if mark[y] == in_region:
+                        touched.add(index[y])
+                stack.extend(children[x])
+            groups.setdefault(frozenset(touched), list()).append(c)
+        k = len(region)
+        keys = [key for key in groups if key]
+        neighbours = [set(index[y] for y in adj[x] if mark[y] == in_region and y != x) for x in region]
+        fill = 0
+        for key in keys:
+            if len(key) < 2:
+                continue
+            members = list(key)
+            fill += len(members) * (len(members) - 1)
+            if fill > WINDOW_MAX_FILL:
+                return False
+            for i in members:
+                neighbours[i].update(members)
+                neighbours[i].discard(i)
+        region_parent = self.ils.decompose_local([list(s) for s in neighbours])
+        depth = [-1] * k
+        for i in range(k):
+            chain = list()
+            x = i
+            while x != -1 and depth[x] == -1:
+                chain.append(x)
+                x = region_parent[x]
+            d = 0 if x == -1 else depth[x] + 1
+            for y in reversed(chain):
+                depth[y] = d
+                d += 1
+        targets = list()
+        for key in keys:
+            deepest = max(key, key=lambda i: depth[i])
+            above = set()
+            x = deepest
+            while x != -1:
+                above.add(x)
+                x = region_parent[x]
+            if not key <= above:
+                return False
+            targets.append(region[deepest])
+        top_parent = parent[v]
+        if top_parent != -1:
+            t.cut(v)
+        for x in region:
+            t.clear_children(x)
+        kids = dict()
+        roots = list()
+        for i in range(k):
+            if region_parent[i] == -1:
+                roots.append(i)
+            else:
+                kids.setdefault(region_parent[i], list()).append(i)
+        order = list(roots)
+        i = 0
+        while i < len(order):
+            order.extend(kids.get(order[i], ()))
+            i += 1
+        for i in reversed(order):
+            if region_parent[i] != -1:
+                t.link(region[i], region[region_parent[i]])
+        if top_parent != -1:
+            for i in roots:
+                t.link(region[i], top_parent)
+            anchor = top_parent
+        else:
+            t.set_root(region[roots[0]])
+            for i in roots[1:]:
+                t.link(region[i], region[roots[0]])
+            anchor = region[roots[0]]
+        for key, target in zip(keys, targets):
+            for c in groups[key]:
+                t.link(c, target)
+        for c in groups.get(frozenset(), ()):
+            t.link(c, anchor)
+        return True
+
+    def window_node(self, path):
+        lo, hi = 0, len(path) - 1
+        if self.subtree_vertices(path[0], REBUILD_MAX_SIZE) is not None:
+            return None
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.subtree_vertices(path[mid], REBUILD_MAX_SIZE) is None:
+                lo = mid
+            else:
+                hi = mid - 1
+        return path[random.randrange(0, lo + 1)]
+
     def try_move(self, nodes, kind, accept):
         t = self.t
         before = t.score()
@@ -1518,7 +1637,9 @@ class DeltaSearch:
                 return True
             return False
         cp = t.checkpoint()
-        self.apply(nodes, kind)
+        if self.apply(nodes, kind) is False:
+            t.rollback(cp)
+            return False
         if accept(before, t.score()):
             t.commit()
             return True
@@ -1574,8 +1695,13 @@ class DeltaSearch:
         t = self.t
         ils = self.ils
         path = None
-        if REBUILD_PROB > 0 and random.random() < REBUILD_PROB:
+        if WINDOW_PROB > 0 and random.random() < WINDOW_PROB:
             path = t.deepest_path()
+            v = self.window_node(path)
+            if v is not None:
+                return [v], 'window'
+        if REBUILD_PROB > 0 and random.random() < REBUILD_PROB:
+            path = t.deepest_path() if path is None else path
             candidates = path[1:]
             for k in range(min(10, len(candidates))):
                 v = candidates[random.randrange(0, len(candidates))]
@@ -1838,19 +1964,24 @@ class IteratedLocalSearch:
         for i, v in enumerate(vertices):
             index[v] = i
         local_adjacency = [[index[w] for w in self.adjacency_list[v] if w in index] for v in vertices]
+        local_parent = self.decompose_local(local_adjacency)
+        return dict((vertices[i], -1 if local_parent[i] == -1 else vertices[local_parent[i]])
+                    for i in range(len(vertices)))
+
+    def decompose_local(self, local_adjacency):
+        k = len(local_adjacency)
         rng = random.Random(random.getrandbits(32)) if REBUILD_NOISE > 0 else None
-        builder = SeparatorConstruction(local_adjacency, len(vertices), None, rng)
+        builder = SeparatorConstruction(local_adjacency, k, None, rng)
         local_parent = builder.build()
-        if REBUILD_BEST_OF_TWO and len(vertices) >= 2:
+        if REBUILD_BEST_OF_TWO and k >= 2:
             other = builder.normalize(self.insertion_forest(local_adjacency, rng or random))
             if forest_depth(other) < forest_depth(local_parent):
                 local_parent = other
-        if len(vertices) <= EXACT_MAX_SIZE:
+        if k <= EXACT_MAX_SIZE:
             exact = ExactTreedepth(local_adjacency, EXACT_BUDGET).solve(forest_depth(local_parent))
             if exact is not None:
                 local_parent = exact
-        return dict((vertices[i], -1 if local_parent[i] == -1 else vertices[local_parent[i]])
-                    for i in range(len(vertices)))
+        return local_parent
 
     @staticmethod
     def insertion_forest(local_adjacency, rng):
