@@ -10,7 +10,9 @@ Settings
     Run                   time limit, stop on SIGINT/SIGTERM, instance selection
     Initial construction  separator candidates: cut vertices, BFS layers, minimum vertex cuts
                           (FLOW_*), hub removal (HUB_*), look-ahead among the best candidates
-                          (SEP_LOOKAHEAD_*); BALANCE_* limits the largest piece in big components
+                          (SEP_LOOKAHEAD_*); BALANCE_* limits the largest piece in big components;
+                          core-periphery split (CORE_*): pendant trees and degree-2 chains are
+                          decomposed apart from the core and hung below their attachment vertices
     Placement             common-ancestor placement (LCA_MAX_DEGREE) and labelled placer size
     Moves                 move weights, selection parameters, share of moves on a deepest path
     Rebuild move          probability, subtree size range, randomisation, exact solver budget;
@@ -50,6 +52,9 @@ SEP_LOOKAHEAD_TIME_SHARE = 0.1
 HUB_CANDIDATES = True
 HUB_MIN_RATIO = 3.0
 HUB_MAX_CUT = 2048
+CORE_PERIPHERY = True
+CORE_CHAINS = True
+CORE_MIN_SHARE = 0.05
 
 LCA_MAX_DEGREE = 8
 LABELED_MIN_NODES = 64
@@ -1258,7 +1263,95 @@ class SeparatorConstruction:
         return new_parent
 
     def build(self):
+        if CORE_PERIPHERY:
+            parent = self.build_core_periphery()
+            if parent is not None:
+                return parent
         return self.normalize(self.build_raw())
+
+    def periphery(self):
+        adj = self.adj
+        n = len(adj)
+        degree = [len(a) for a in adj]
+        in_core = [True] * n
+        stack = [v for v in range(n) if degree[v] <= 1]
+        while stack:
+            v = stack.pop()
+            if not in_core[v]:
+                continue
+            in_core[v] = False
+            for u in adj[v]:
+                if in_core[u]:
+                    degree[u] -= 1
+                    if degree[u] <= 1:
+                        stack.append(u)
+        if CORE_CHAINS:
+            chain_vertices = [v for v in range(n) if in_core[v] and degree[v] == 2]
+            for v in chain_vertices:
+                in_core[v] = False
+        return in_core
+
+    def sub_builder(self, vertices):
+        index = dict((v, i) for i, v in enumerate(vertices))
+        local = [[index[u] for u in self.adj[v] if u in index] for v in vertices]
+        return SeparatorConstruction(local, len(vertices), self.flow_deadline, self.rng, self.lookahead_deadline)
+
+    def build_core_periphery(self):
+        adj = self.adj
+        n = len(adj)
+        if n < 8:
+            return None
+        in_core = self.periphery()
+        core = [v for v in range(n) if in_core[v]]
+        outer = [v for v in range(n) if not in_core[v]]
+        if not core or len(outer) < CORE_MIN_SHARE * n:
+            return None
+        core_index = dict((v, i) for i, v in enumerate(core))
+        outer_builder = self.sub_builder(outer)
+        pieces = outer_builder.components(list(range(len(outer))))
+        core_adj = [set(core_index[u] for u in adj[v] if in_core[u]) for v in core]
+        attachments = list()
+        for piece in pieces:
+            touched = set()
+            for i in piece:
+                for u in adj[outer[i]]:
+                    if in_core[u]:
+                        touched.add(core_index[u])
+            touched = list(touched)
+            for a in touched:
+                core_adj[a].update(touched)
+                core_adj[a].discard(a)
+            attachments.append(touched)
+        core_builder = SeparatorConstruction([list(s) for s in core_adj], len(core), self.flow_deadline,
+                                             self.rng, self.lookahead_deadline)
+        core_parent = core_builder.build()
+        core_depth = [0] * len(core)
+        for i in range(len(core)):
+            stack = list()
+            x = i
+            while x != -1 and core_depth[x] == 0:
+                stack.append(x)
+                x = core_parent[x]
+            d = 0 if x == -1 else core_depth[x]
+            while stack:
+                d += 1
+                core_depth[stack.pop()] = d
+        outer_parent = outer_builder.build()
+        parent = [-1] * n
+        for i, v in enumerate(core):
+            if core_parent[i] != -1:
+                parent[v] = core[core_parent[i]]
+        for i, v in enumerate(outer):
+            if outer_parent[i] != -1:
+                parent[v] = outer[outer_parent[i]]
+        for piece, touched in zip(pieces, attachments):
+            if not touched:
+                continue
+            target = core[max(touched, key=lambda a: core_depth[a])]
+            for i in piece:
+                if outer_parent[i] == -1:
+                    parent[outer[i]] = target
+        return self.normalize(parent)
 
     def build_raw(self):
         n = len(self.adj)
