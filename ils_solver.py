@@ -16,7 +16,9 @@ Settings
     Placement             common-ancestor placement (LCA_MAX_DEGREE) and labelled placer size
     Moves                 move weights, selection parameters, share of moves on a deepest path
     Rebuild move          probability, subtree size range, randomisation, exact solver budget;
-                          window rebuild of the top levels of subtrees too large to rebuild
+                          window rebuild of the top levels of subtrees too large to rebuild;
+                          separator replacement: a new top separator for the subtree below a
+                          separator run on a deepest path, the pieces below rebuilt or kept
     Search                objective, tabu list, perturbation, optional repair after each move
     Delta evaluation      in-place search, its moves, size limit for incremental moves, checks
 """
@@ -79,6 +81,9 @@ EXACT_BUDGET = 3000
 WINDOW_PROB = 0.02
 WINDOW_MAX_SIZE = 5000
 WINDOW_MAX_FILL = 200000
+SEPARATOR_PROB = 0.02
+SEPARATOR_MIN_SIZE = 64
+SEPARATOR_MAX_SIZE = 100000
 
 SECONDARY_OBJECTIVE = True
 TABU_FIX = True
@@ -1236,6 +1241,11 @@ class SeparatorConstruction:
             while stack:
                 d += 1
                 depth[stack.pop()] = d
+        return self.eliminate(depth)
+
+    def eliminate(self, depth):
+        adj = self.adj
+        n = len(adj)
         buckets = [list() for i in range(max(depth) + 1)] if n else list()
         for v in range(n):
             buckets[depth[v]].append(v)
@@ -1578,6 +1588,8 @@ class DeltaSearch:
                 self.place(v)
         elif kind == 'window':
             return self.apply_window(nodes[0])
+        elif kind == 'separator':
+            return self.apply_separator(nodes[0])
         elif kind == 'rebuild':
             top = nodes[0]
             p = t.parent[top]
@@ -1706,6 +1718,122 @@ class DeltaSearch:
             t.link(c, anchor)
         return True
 
+    def replace_region(self, top, region, region_parent):
+        t = self.t
+        parent = t.parent
+        k = len(region)
+        top_parent = parent[top]
+        if top_parent != -1:
+            t.cut(top)
+        for x in region:
+            t.clear_children(x)
+        kids = dict()
+        roots = list()
+        for i in range(k):
+            if region_parent[i] == -1:
+                roots.append(i)
+            else:
+                kids.setdefault(region_parent[i], list()).append(i)
+        order = list(roots)
+        i = 0
+        while i < len(order):
+            order.extend(kids.get(order[i], ()))
+            i += 1
+        for i in reversed(order):
+            if region_parent[i] != -1:
+                t.link(region[i], region[region_parent[i]])
+        if top_parent != -1:
+            for i in roots:
+                t.link(region[i], top_parent)
+            return top_parent
+        t.set_root(region[roots[0]])
+        for i in roots[1:]:
+            t.link(region[i], region[roots[0]])
+        return region[roots[0]]
+
+    def apply_separator(self, top):
+        t = self.t
+        adj, children = self.adj, t.children
+        region = self.subtree_vertices(top, SEPARATOR_MAX_SIZE)
+        if region is None or len(region) < SEPARATOR_MIN_SIZE:
+            return False
+        k = len(region)
+        self.stamp += 1
+        in_region = self.stamp
+        mark = self.mark_a
+        index = dict()
+        for i, x in enumerate(region):
+            mark[x] = in_region
+            index[x] = i
+        old_depth = [0] * k
+        old_depth[0] = 1
+        for i in range(k):
+            for c in children[region[i]]:
+                old_depth[index[c]] = old_depth[i] + 1
+        old_run = set()
+        x = top
+        while True:
+            old_run.add(index[x])
+            if len(children[x]) != 1:
+                break
+            x = children[x][0]
+        local_adjacency = [[index[y] for y in adj[x] if mark[y] == in_region and y != x] for x in region]
+        rng = random.Random(random.getrandbits(32))
+        builder = SeparatorConstruction(local_adjacency, k, None, rng)
+        sep = builder.best_separator(list(range(k)))
+        if set(sep) == old_run or len(sep) >= k:
+            return False
+        key = [0] * k
+        for j, s in enumerate(sep):
+            key[s] = j + 1
+        base = len(sep)
+        removed = builder.new_stamp()
+        for s in sep:
+            builder.mark[s] = removed
+        rest = [i for i in range(k) if builder.mark[i] != removed]
+        for piece in builder.components(rest):
+            if REBUILD_MIN_SIZE <= len(piece) <= REBUILD_MAX_SIZE:
+                piece_index = dict((v, j) for j, v in enumerate(piece))
+                piece_adjacency = [[piece_index[u] for u in builder.adj[v] if u in piece_index] for v in piece]
+                piece_parent = self.ils.decompose_local(piece_adjacency)
+                piece_depth = [0] * len(piece)
+                for j in range(len(piece)):
+                    stack = list()
+                    y = j
+                    while y != -1 and piece_depth[y] == 0:
+                        stack.append(y)
+                        y = piece_parent[y]
+                    d = 0 if y == -1 else piece_depth[y]
+                    while stack:
+                        d += 1
+                        piece_depth[stack.pop()] = d
+                for j, v in enumerate(piece):
+                    key[v] = base + piece_depth[j]
+            else:
+                for v in piece:
+                    key[v] = base + old_depth[v]
+        region_parent = builder.eliminate(key)
+        self.replace_region(top, region, region_parent)
+        return True
+
+    def separator_node(self, path):
+        children = self.t.children
+        runs = list()
+        i = 0
+        while i < len(path):
+            j = i
+            while j < len(path) - 1 and len(children[path[j]]) == 1:
+                j += 1
+            runs.append((path[i], j - i + 1))
+            i = j + 1
+        total = sum(length for v, length in runs)
+        r = random.random() * total
+        for v, length in runs:
+            r -= length
+            if r < 0:
+                return v
+        return runs[-1][0]
+
     def window_node(self, path):
         lo, hi = 0, len(path) - 1
         if self.subtree_vertices(path[0], REBUILD_MAX_SIZE) is not None:
@@ -1793,6 +1921,9 @@ class DeltaSearch:
             v = self.window_node(path)
             if v is not None:
                 return [v], 'window'
+        if SEPARATOR_PROB > 0 and random.random() < SEPARATOR_PROB:
+            path = t.deepest_path() if path is None else path
+            return [self.separator_node(path)], 'separator'
         if REBUILD_PROB > 0 and random.random() < REBUILD_PROB:
             path = t.deepest_path() if path is None else path
             candidates = path[1:]
